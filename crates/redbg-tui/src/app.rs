@@ -1626,6 +1626,8 @@ fn draw_header(frame: &mut ratatui::Frame, app: &App, area: Rect) {
 /// to "how big is this" and "1468006" is arithmetic homework.
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    // Precision past 2^52 bytes is four petabytes of irrelevance.
+    #[allow(clippy::cast_precision_loss)]
     let mut value = bytes as f64;
     let mut unit = 0usize;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
