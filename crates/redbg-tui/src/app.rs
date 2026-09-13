@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use redbg_engine::{Carving, Decompilations, Origin, Workspace};
 use redbg_model::Va;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::listing::Listing;
 use crate::menu::{Action, MenuBar, MenuState};
@@ -89,6 +89,14 @@ pub struct App {
     assembler: redbg_engine::Assembler,
     /// Binaries opened recently, newest first, as the File menu shows them.
     recent: Vec<String>,
+    /// Bytes this binary's session occupies, and when that was last counted.
+    ///
+    /// Cached: counting means walking a directory that can hold a Ghidra project and an
+    /// extracted filesystem, and Law 3 says nothing blocks the render. It is refreshed on
+    /// a timer rather than on every write, because the number only has to be roughly
+    /// right and the writes that move it are the slow ones anyway.
+    session_size: Option<u64>,
+    session_size_at: Option<Instant>,
     tools: Vec<ToolRow>,
     quit: bool,
     dirty: bool,
@@ -121,6 +129,8 @@ impl App {
             patch_dialog: None,
             assembler: redbg_engine::Assembler::discover(),
             recent: Vec::new(),
+            session_size: None,
+            session_size_at: None,
             tools: survey_tools(),
             quit: false,
             dirty: true,
@@ -769,6 +779,28 @@ impl App {
         }
     }
 
+    /// How often to recount the session directory.
+    const SESSION_SIZE_EVERY: Duration = Duration::from_secs(3);
+
+    /// Recount the session's size, if it has been long enough.
+    ///
+    /// Called from the event loop rather than the header: a directory walk belongs nowhere
+    /// near a render (Law 3), and the number only has to be roughly right.
+    fn refresh_session_size(&mut self) {
+        let due = self
+            .session_size_at
+            .is_none_or(|at| at.elapsed() >= Self::SESSION_SIZE_EVERY);
+        if !due {
+            return;
+        }
+        self.session_size_at = Some(Instant::now());
+        let next = self.workspace.active().session_size();
+        if next != self.session_size {
+            self.session_size = next;
+            self.dirty = true;
+        }
+    }
+
     /// Put the open binaries at the top of the recent list, and read it back.
     ///
     /// Read back rather than assumed: the file is the shared one, so another redbg may
@@ -1022,6 +1054,7 @@ fn event_loop(
         // A running decompilation needs the clock to advance so its elapsed time updates;
         // otherwise the loop only wakes on input, which costs nothing when idle.
         // Background workers report in here; a running one also keeps the clock visible.
+        app.refresh_session_size();
         if app.decomp.poll() | app.carving.poll() {
             // A finished run is worth keeping: decompiling is the slowest thing redbg does,
             // and its result does not change for a fixed binary and tool version.
@@ -1570,13 +1603,41 @@ fn draw_header(frame: &mut ratatui::Frame, app: &App, area: Rect) {
             Style::default().fg(t.status),
         ));
     }
-    let stats = app.workspace.active().sweep_stats();
-    spans.push(sep);
+    spans.push(sep.clone());
     spans.push(Span::styled(
-        format!("{} insns", stats.instructions),
+        human_size(img.file_len()),
         Style::default().fg(t.comment_auto),
     ));
+    // The session's own size, which is the other number a user wants: how much disk this
+    // binary has cost them in caches, decompilation and extracted files.
+    if let Some(session) = app.session_size {
+        spans.push(sep);
+        spans.push(Span::styled(
+            format!("session {}", human_size(session)),
+            Style::default().fg(t.comment_auto),
+        ));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// A byte count at the scale a person reads it at.
+///
+/// Powers of 1024 with one decimal place above a kilobyte, because "1.4 MB" is the answer
+/// to "how big is this" and "1468006" is arithmetic homework.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let name = UNITS.get(unit).copied().unwrap_or("B");
+    if unit == 0 {
+        format!("{bytes} {name}")
+    } else {
+        format!("{value:.1} {name}")
+    }
 }
 
 fn draw_status(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {

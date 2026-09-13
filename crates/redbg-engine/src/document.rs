@@ -230,6 +230,15 @@ impl Document {
         self.session_dir.clone().unwrap_or_else(std::env::temp_dir)
     }
 
+    /// Bytes this binary's session occupies on disk.
+    ///
+    /// `None` when there is no session — which is a different thing from an empty one, and
+    /// the header should say so rather than showing a confident zero.
+    pub fn session_size(&self) -> Option<u64> {
+        let dir = self.session_dir.as_deref()?;
+        Some(redbg_session::SessionPaths::from_root(dir).size_on_disk())
+    }
+
     /// This binary's session directory, if it has one.
     ///
     /// `None` for a document opened without a session store, where annotations live only as

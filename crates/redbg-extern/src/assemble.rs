@@ -65,9 +65,21 @@ impl Assembler {
         let object = work.join("patch.o");
         let _ = std::fs::remove_file(&object);
 
+        // redbg shows x86 in Intel syntax, because that is what a disassembler is read in.
+        // `as` defaults to AT&T, so handing it the line straight off the screen fails with
+        // "unknown use of instruction mnemonic without a size suffix" — it is reading
+        // `mov eax, 1` as AT&T, where the mnemonic needs a width and the registers need
+        // `%`. The assembler has to be told which dialect it is being given.
+        //
+        // `noprefix` because the text has no `%` on its registers, for the same reason.
+        let dialect = if matches!(arch, Arch::X86 | Arch::X86_64) {
+            ".intel_syntax noprefix\n"
+        } else {
+            ""
+        };
         // `.org` is what makes a pc-relative operand encode against its real address rather
         // than against zero.
-        let source = format!(".text\n.org 0\n{}\n", text.trim());
+        let source = format!("{dialect}.text\n.org 0\n{}\n", text.trim());
         let mut child = Command::new(assembler)
             .arg("-target")
             .arg(target)
@@ -219,8 +231,24 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, vec![0x1f, 0x04, 0x00, 0x31]);
 
+        // x86 in the syntax redbg shows it in. `as` reads AT&T by default, so this is the
+        // case that failed for every x86 instruction with an operand: `mov eax, 1` is not
+        // AT&T, and the assembler said so.
         let x86 = a.assemble(Arch::X86_64, "nop", 0x1000, &work).unwrap();
         assert_eq!(x86, vec![0x90]);
+        let intel = a
+            .assemble(Arch::X86_64, "mov eax, 1", 0x1000, &work)
+            .unwrap();
+        assert_eq!(intel, vec![0xb8, 0x01, 0x00, 0x00, 0x00]);
+        let mem = a
+            .assemble(
+                Arch::X86_64,
+                "cmp dword ptr [rbp - 8], 0xb00b",
+                0x1000,
+                &work,
+            )
+            .unwrap();
+        assert_eq!(mem, vec![0x81, 0x7d, 0xf8, 0x0b, 0xb0, 0x00, 0x00]);
 
         // Nonsense is reported as the assembler's own complaint, not swallowed.
         let err = a

@@ -221,6 +221,11 @@ pub struct SessionPaths {
 }
 
 impl SessionPaths {
+    /// Wrap a directory that is already a session, for asking about one redbg has open.
+    pub fn from_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -241,6 +246,43 @@ impl SessionPaths {
     }
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
+    }
+
+    /// Bytes this session occupies on disk.
+    ///
+    /// Walked rather than tracked: the decompiler's project directory, the extracted files
+    /// and the caches all grow behind redbg's back, and a number that only counted what
+    /// redbg wrote itself would be wrong in the direction that matters.
+    ///
+    /// Unreadable entries are skipped rather than failing the whole sum — a size in the
+    /// header is worth having approximately.
+    pub fn size_on_disk(&self) -> u64 {
+        fn walk(dir: &Path, budget: &mut u32) -> u64 {
+            if *budget == 0 {
+                return 0;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            let mut total = 0u64;
+            for entry in entries.flatten() {
+                *budget = budget.saturating_sub(1);
+                if *budget == 0 {
+                    break;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_dir() {
+                    total = total.saturating_add(walk(&entry.path(), budget));
+                } else {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+            total
+        }
+        // A bound, because this is called from a render path and a session that has
+        // extracted a filesystem image can hold a great many files.
+        let mut budget = 50_000u32;
+        walk(self.root(), &mut budget)
     }
 
     pub fn ensure_created(&self) -> Result<()> {
