@@ -344,6 +344,44 @@ copy; make the patched state visible in the listing rather than silently alterin
 shown; and keep the original bytes recoverable. Needs an assembler (`keystone`, or Capstone's
 counterpart) and a patch set persisted with the session.
 
+### IDA as a decompiler provider
+
+Ghidra is the only decompiler wired up. The seam for a second one already exists and already
+names this one: `Decompiler` is three methods, `provider_by_name` has an `ida` arm that
+errors by name, the settings picker lists it, and everything downstream — the JSONL
+contract, the session cache keyed by provider and version, the line↔address map, the
+`FUN_`→`sub_` rewriting, the Law 9 refusal — is provider-agnostic already.
+
+So the work is about **150 lines of Rust and 80 of IDAPython**: a `RedbgExport.py` mirroring
+`RedbgExport.java` (walk `idautils.Functions()`, `ida_hexrays.decompile(ea)`, emit the same
+JSON lines), plus discovery and a provider impl. Half a day to a day.
+
+**What blocks it is a licence, not the code.** Driving IDA the way redbg drives Ghidra needs:
+
+- a headless binary — `idat`/`idat64`, which ships with IDA **Pro**. Free and Home have only
+  the GUI `ida`/`ida64`;
+- IDAPython — absent from IDA Free entirely;
+- a Hex-Rays licence for the architecture in question. Hex-Rays is a separate product from
+  IDA and is licensed per architecture, so `hexx64` alone means x86-64 pseudocode and nothing
+  for ARM64.
+
+Anyone building this should run `crates/redbg-extern/scripts/RedbgProbe.py` first on a
+machine with IDA Pro:
+
+```sh
+idat64 -A -S"RedbgProbe.py /tmp/redbg-probe.txt" -L/tmp/ida.log <binary>
+```
+
+It answers the questions documentation cannot: whether `-A -S` really runs headless, what
+`decompile()` raises and on which functions, and which of the several line→address routes
+Hex-Rays offers actually works in that version. `get_line_item`, `get_eamap` and
+`get_boundaries` all exist and which one to use varies; Ghidra's equivalent is one tidy
+`ClangLine` walk and IDA's is not.
+
+Write the provider against the probe's output rather than against the documentation. The
+Rust half can be built and tested anywhere with a stub that emits the expected JSON lines —
+it is the IDAPython half that has to be run to be believed.
+
 ### Call graph export
 
 Emit the call graph as DOT or Mermaid. Cheap — the CSR cross-reference index already holds
