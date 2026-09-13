@@ -18,6 +18,11 @@ use crate::theme::Theme;
 pub struct PatchDialog {
     pub va: Va,
     pub input: String,
+    /// Where in `input` typing goes, counted in characters.
+    ///
+    /// An edit box that can only append is one you have to retype a line in to fix a typo
+    /// near its start.
+    cursor: usize,
     /// The instruction as it was, for the comment the patch leaves behind.
     pub original: String,
     /// How many bytes there is room for.
@@ -38,10 +43,62 @@ impl PatchDialog {
     pub fn new(va: Va, text: &str, room: usize) -> Self {
         Self {
             va,
+            cursor: text.chars().count(),
             input: text.to_string(),
             original: text.to_string(),
             room,
         }
+    }
+
+    /// Insert at the cursor, rather than at the end.
+    pub fn insert(&mut self, c: char) {
+        let at = self.byte_at(self.cursor);
+        self.input.insert(at, c);
+        self.cursor += 1;
+    }
+
+    /// Delete the character before the cursor.
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor -= 1;
+        let at = self.byte_at(self.cursor);
+        self.input.remove(at);
+    }
+
+    /// Delete the character under the cursor.
+    pub fn delete(&mut self) {
+        if self.cursor >= self.input.chars().count() {
+            return;
+        }
+        let at = self.byte_at(self.cursor);
+        self.input.remove(at);
+    }
+
+    pub fn move_cursor(&mut self, delta: i64) {
+        let last = i64::try_from(self.input.chars().count()).unwrap_or(0);
+        let next = i64::try_from(self.cursor)
+            .unwrap_or(0)
+            .saturating_add(delta);
+        self.cursor = usize::try_from(next.clamp(0, last)).unwrap_or(0);
+    }
+
+    pub fn move_to_start(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_to_end(&mut self) {
+        self.cursor = self.input.chars().count();
+    }
+
+    /// The byte offset of character `index`. Characters, not bytes, because a user counts
+    /// what they can see and an operand can carry a multi-byte character.
+    fn byte_at(&self, index: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(index)
+            .map_or(self.input.len(), |(at, _)| at)
     }
 
     pub fn render(&self, frame: &mut ratatui::Frame, area: Rect, theme: &Theme, preview: &Preview) {
@@ -73,11 +130,23 @@ impl PatchDialog {
         // The input in the listing's own colours, so what is being typed reads as the
         // instruction it will become rather than as a line of text.
         let mut typed = vec![Span::styled("  \u{203a}    ", dim)];
-        typed.extend(crate::syntax::highlight_asm(&self.input, theme));
+        let at = self.byte_at(self.cursor);
+        let (before, after) = self.input.split_at(at);
+        typed.extend(crate::syntax::highlight_asm(before, theme));
+        // The cursor is a cell, drawn over whatever character it sits on, so it shows where
+        // typing will land rather than only that the box has focus.
+        let mut tail = after.chars();
+        let under = tail.next();
         typed.push(Span::styled(
-            "\u{2588}",
-            Style::default().fg(theme.chrome_focus),
+            under.map_or_else(|| " ".to_string(), |c| c.to_string()),
+            Style::default()
+                .fg(theme.cursor_bg)
+                .bg(theme.chrome_focus)
+                .add_modifier(Modifier::BOLD),
         ));
+        if under.is_some() {
+            typed.extend(crate::syntax::highlight_asm(tail.as_str(), theme));
+        }
         lines.push(Line::from(typed));
         lines.push(Line::from(Span::raw("")));
 

@@ -44,7 +44,7 @@ impl Assembler {
     /// Assemble one instruction for `arch`, at `va`.
     ///
     /// The address matters: a branch assembles to a displacement from where it sits, so the
-    /// same text at two addresses is two different encodings. `.org` places it.
+    /// same text at two addresses is two different encodings.
     pub fn assemble(&self, arch: Arch, text: &str, va: u64, work: &Path) -> Result<Vec<u8>> {
         let Some(assembler) = &self.path else {
             return Err(RedbgError::new(
@@ -77,9 +77,18 @@ impl Assembler {
         } else {
             ""
         };
-        // `.org` is what makes a pc-relative operand encode against its real address rather
-        // than against zero.
-        let source = format!("{dialect}.text\n.org 0\n{}\n", text.trim());
+        // A branch's target is an absolute address on screen, but what gets encoded is a
+        // displacement from where the branch sits. The assembler is given this instruction
+        // on its own at offset zero, so an absolute target is measured from zero and comes
+        // out billions of bytes away -- "invalid operand for instruction". Rewriting it as
+        // `. + delta` encodes the same displacement wherever it is assembled, which is the
+        // only part that reaches the bytes.
+        //
+        // `.org <address>` is the obvious alternative and is a trap: the assembler fills
+        // the gap, so placing one instruction at 0x100003ecd writes a quarter of a gigabyte
+        // of padding first.
+        let prepared = relative_branch(text.trim(), va);
+        let source = format!("{dialect}.text\n.org 0\n{ORIGIN}:\n{prepared}\n");
         let mut child = Command::new(assembler)
             .arg("-target")
             .arg(target)
@@ -115,9 +124,62 @@ impl Assembler {
                 first.trim().to_string(),
             ));
         }
-        let _ = va;
         text_section(&object)
     }
+}
+
+/// The label marking where the instruction sits, for a branch to measure against.
+const ORIGIN: &str = "__redbg_origin";
+
+/// Mnemonics whose operand names a place rather than a value.
+///
+/// Listed rather than inferred: rewriting the operand of something that is *not* a branch
+/// changes what it means. `mov eax, 0x3eeb` loads a number, and turning that into
+/// `. + delta` would quietly load a different one.
+fn is_branch(mnemonic: &str) -> bool {
+    let lowered = mnemonic.trim().to_ascii_lowercase();
+    // `b.gt` and `b.ne` branch on the `b`.
+    let stem = lowered.split('.').next().unwrap_or(&lowered);
+    matches!(
+        stem,
+        "call" | "bl" | "b" | "jmp" | "loop" | "loope" | "loopne"
+    ) || stem.starts_with('j')
+        || stem.starts_with("cb")
+        || stem.starts_with("tb")
+}
+
+/// Rewrite a branch's absolute target into an offset from where the branch sits.
+///
+/// Only for branches, only when the operand is a bare number, and anything else is handed
+/// to the assembler untouched to be accepted or complained about on its own terms.
+fn relative_branch(text: &str, va: u64) -> String {
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let (Some(mnemonic), Some(operand)) = (parts.next(), parts.next()) else {
+        return text.to_string();
+    };
+    if !is_branch(mnemonic) {
+        return text.to_string();
+    }
+    // `#` is how aarch64 writes an immediate; the value is the same either way.
+    let Some(target) = parse_address(operand.trim().trim_start_matches('#')) else {
+        return text.to_string();
+    };
+    let delta = target.wrapping_sub(va).cast_signed();
+    // Against a label rather than `.`: clang's integrated assembler rejects `.` inside an
+    // expression in Intel syntax, and a label reads the same in every dialect.
+    if delta < 0 {
+        format!("{mnemonic} {ORIGIN} - {:#x}", delta.unsigned_abs())
+    } else {
+        format!("{mnemonic} {ORIGIN} + {delta:#x}")
+    }
+}
+
+fn parse_address(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    text.parse().ok()
 }
 
 /// What to pass `as -target`. The triple only has to be right about the architecture: the
@@ -249,6 +311,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mem, vec![0x81, 0x7d, 0xf8, 0x0b, 0xb0, 0x00, 0x00]);
+
+        // A branch's target is absolute on screen and a displacement in the encoding. This
+        // is the case that failed for every branch on every architecture: assembled at zero
+        // with an absolute target, the displacement is billions of bytes and does not fit.
+        let near = a
+            .assemble(Arch::X86_64, "jne 0x100003eeb", 0x1_0000_3ecd, &work)
+            .unwrap();
+        // The short encoding, because the assembler picks the shortest that reaches: 0x1e
+        // forward, less the two bytes of the jump itself. The original at that address was
+        // six bytes, so a caller replacing it has to pad -- that is the caller's business,
+        // and doing it here would hide which bytes came from the user.
+        assert_eq!(near, vec![0x75, 0x1c]);
+
+        // Backwards too, which is what every loop looks like.
+        let back = a
+            .assemble(Arch::Aarch64, "b.gt #0x1000009b0", 0x1_0000_09c8, &work)
+            .unwrap();
+        assert_eq!(back.len(), 4);
+
+        // A non-branch keeps its operand: rewriting `mov` would load a different number.
+        let mov = a
+            .assemble(Arch::X86_64, "mov eax, 0x3eeb", 0x1_0000_3ecd, &work)
+            .unwrap();
+        assert_eq!(mov, vec![0xb8, 0xeb, 0x3e, 0x00, 0x00]);
 
         // Nonsense is reported as the assembler's own complaint, not swallowed.
         let err = a

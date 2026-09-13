@@ -867,13 +867,14 @@ impl App {
                 Err(e) => return Preview::Bad(e.message().to_string()),
             }
         };
-        if bytes.len() != dialog.room {
-            return Preview::Bad(format!(
-                "{} bytes; this instruction is {}",
-                bytes.len(),
-                dialog.room
-            ));
-        }
+        // An assembler picks the shortest encoding that reaches, so a branch retyped as
+        // itself can come back shorter than the one it replaces. Filling the rest with nops
+        // is the only thing it could sensibly mean — and the padded bytes are on screen
+        // before Enter, so it is visible rather than done behind the user's back.
+        let bytes = match pad_to(bytes, dialog.room, doc.arch()) {
+            Ok(bytes) => bytes,
+            Err(why) => return Preview::Bad(why),
+        };
         Preview::Ready(bytes.clone(), self.disassemble_preview(&bytes, dialog.va))
     }
 
@@ -1620,6 +1621,40 @@ fn draw_header(frame: &mut ratatui::Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// Fill a short replacement out to the room available, with nops.
+///
+/// Only forwards: something longer than what it replaces would move every instruction after
+/// it, which is a different and much larger operation than editing one line.
+fn pad_to(mut bytes: Vec<u8>, room: usize, arch: redbg_model::Arch) -> Result<Vec<u8>, String> {
+    if bytes.len() == room {
+        return Ok(bytes);
+    }
+    if bytes.len() > room {
+        return Err(format!("{} bytes; this instruction is {room}", bytes.len()));
+    }
+    let short = room - bytes.len();
+    let nop: &[u8] = match arch {
+        redbg_model::Arch::X86 | redbg_model::Arch::X86_64 => &[0x90],
+        redbg_model::Arch::Aarch64 => &[0x1f, 0x20, 0x03, 0xd5],
+        // Somewhere without a nop redbg knows: say so rather than filling with a byte that
+        // means something else here.
+        _ => {
+            return Err(format!(
+                "{short} bytes short, and redbg has no nop for this arch"
+            ));
+        }
+    };
+    if short % nop.len() != 0 {
+        return Err(format!(
+            "{short} bytes short, which is not a whole number of nops"
+        ));
+    }
+    for _ in 0..short / nop.len() {
+        bytes.extend_from_slice(nop);
+    }
+    Ok(bytes)
+}
+
 /// A byte count at the scale a person reads it at.
 ///
 /// Powers of 1024 with one decimal place above a kilobyte, because "1.4 MB" is the answer
@@ -1849,13 +1884,14 @@ fn patch_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => app.patch_dialog = None,
         KeyCode::Enter => app.write_patch(),
-        KeyCode::Backspace => {
-            dialog.input.pop();
-        }
+        KeyCode::Backspace => dialog.backspace(),
+        KeyCode::Delete => dialog.delete(),
+        KeyCode::Left => dialog.move_cursor(-1),
+        KeyCode::Right => dialog.move_cursor(1),
+        KeyCode::Home | KeyCode::Up => dialog.move_to_start(),
+        KeyCode::End | KeyCode::Down => dialog.move_to_end(),
         // A chord is not text, here as anywhere else.
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            dialog.input.push(c);
-        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => dialog.insert(c),
         _ => {}
     }
 }
