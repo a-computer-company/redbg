@@ -1,0 +1,12 @@
+{
+  "addr_contains": 0.5,
+  "addr_offset_of": 0.5,
+  "addr_saturating_offset": 0.5,
+  "code_index_back_100k": 17.5,
+  "code_index_back_60": 254.8,
+  "code_index_is_start": 0.9,
+  "code_index_next_start": 2.2,
+  "code_index_prev_start": 2.0,
+  "code_index_rank": 3.0,
+  "code_index_select": 15.2
+}

@@ -1,0 +1,21 @@
+[package]
+name = "redbg-disasm"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "Architecture abstraction, instruction decoding, and the listing line model."
+
+[dependencies]
+redbg-model = { workspace = true }
+thiserror = { workspace = true }
+smallvec = { workspace = true }
+capstone = "0.14.0"
+
+[dev-dependencies]
+redbg-binfmt = { workspace = true }
+
+[lints]
+workspace = true

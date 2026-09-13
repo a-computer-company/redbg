@@ -1,0 +1,377 @@
+//! `redbg` — a fast terminal UI for reverse engineering.
+//!
+//! This binary is a thin shell (PLAN.md §3 Law 1): it parses arguments, sets up logging and
+//! the panic policy, and hands off. Every capability lives in the engine and is reachable
+//! from both the TUI and the CLI.
+
+mod doctor;
+mod inspect;
+
+use anyhow::Result;
+use clap::{CommandFactory, Parser, Subcommand};
+use redbg_session::{Config, Store};
+
+#[derive(Parser)]
+#[command(
+    name = "redbg",
+    version,
+    about = "A fast terminal UI for reverse engineering",
+    long_about = None,
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    /// Binary to open in the TUI.
+    binary: Option<std::path::PathBuf>,
+
+    /// Log to stderr as well as to the session log.
+    #[arg(long, short, global = true)]
+    verbose: bool,
+
+    /// Machine-readable output. Agents should use this (see docs/AGENTS.md).
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Which slice of a universal binary to open: `x86_64`, `aarch64`, ...
+    #[arg(long, global = true)]
+    arch: Option<String>,
+
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show a binary's format, architecture, entry point and sections.
+    Info {
+        binary: std::path::PathBuf,
+        /// Which slice of a universal binary to read: `x86_64`, `aarch64`, ...
+        #[arg(long)]
+        arch: Option<String>,
+    },
+    /// Disassemble instructions.
+    Disasm {
+        binary: std::path::PathBuf,
+        /// Where to start: an address, a symbol, a section name, or `entry`.
+        #[arg(long, short = 'a')]
+        at: Option<String>,
+        /// How many instructions to decode.
+        #[arg(long, short = 'n', default_value_t = 32)]
+        count: usize,
+        /// Show raw instruction bytes.
+        #[arg(long, short = 'b')]
+        bytes: bool,
+        #[arg(long)]
+        arch: Option<String>,
+    },
+    /// List discovered functions, with cross-reference counts.
+    Functions {
+        binary: std::path::PathBuf,
+        /// Only functions whose name contains this.
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// List extracted strings.
+    Strings {
+        binary: std::path::PathBuf,
+        #[arg(long, default_value_t = 4)]
+        min: usize,
+        /// Only strings containing this.
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// List what references an address.
+    Xrefs {
+        binary: std::path::PathBuf,
+        /// The address, symbol, or function to look up.
+        #[arg(long, short = 't')]
+        to: String,
+    },
+    /// Search names, strings, bytes or disassembly.
+    ///
+    /// A prefix picks the scope: `sym:` `str:` `bytes:` `insn:` `call:`, and `re:` makes
+    /// the rest a regex. With no prefix it searches rendered disassembly.
+    Search {
+        binary: std::path::PathBuf,
+        /// The query, e.g. `sym:acl`, `bytes:de ad ?? ef`, `re:^b\.(gt|lt)`.
+        #[arg(long, short = 'q')]
+        query: String,
+        /// Where to start scanning disassembly; the rest wraps back to here.
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Scan for embedded files with binwalk, and report entropy.
+    Carve { binary: std::path::PathBuf },
+    /// Report which external tools are present and what degrades without each.
+    Doctor,
+    /// Inspect configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Inspect the session store.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print the effective configuration, after file and environment overrides.
+    Print,
+    /// Print where the configuration file is looked for.
+    Path,
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// List existing sessions, newest first.
+    Ls,
+    /// Print the store root.
+    Path,
+}
+
+fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+
+    // Install before anything can panic, and before the terminal is touched.
+    redbg_tui::install_panic_hook(crash_dir());
+    init_logging(cli.verbose);
+
+    match run(&cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            report_error(&e, cli.json);
+            std::process::ExitCode::from(exit_status(&e))
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<()> {
+    match &cli.cmd {
+        Some(Cmd::Info { binary, arch }) => {
+            let target = target(binary, arch.as_deref(), cli.json)?;
+            inspect::info(&target)
+        }
+        Some(Cmd::Disasm {
+            binary,
+            at,
+            count,
+            bytes,
+            arch,
+        }) => {
+            let target = target(binary, arch.as_deref(), cli.json)?;
+            let args = inspect::DisasmArgs {
+                at: at.as_deref(),
+                count: *count,
+                bytes: *bytes,
+            };
+            inspect::disasm(&target, &args)
+        }
+        Some(Cmd::Functions { binary, filter }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::functions(&t, filter.as_deref())
+        }
+        Some(Cmd::Strings {
+            binary,
+            min,
+            filter,
+        }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::strings(&t, *min, filter.as_deref())
+        }
+        Some(Cmd::Xrefs { binary, to }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::xrefs(&t, to)
+        }
+        Some(Cmd::Search {
+            binary,
+            query,
+            from,
+            limit,
+        }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::search(&t, query, from.as_deref(), *limit)
+        }
+        Some(Cmd::Carve { binary }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::carve(&t)
+        }
+        Some(Cmd::Doctor) => doctor::run(cli.json),
+        Some(Cmd::Config { action }) => config(action, cli.json),
+        Some(Cmd::Session { action }) => session(action, cli.json),
+        None => {
+            if let Some(path) = &cli.binary {
+                return open(path, cli.arch.as_deref());
+            }
+            // No arguments: show help rather than an empty screen or an error.
+            let _ = Cli::command().print_help();
+            println!();
+            Ok(())
+        }
+    }
+}
+
+/// Build the target for an inspection command, rejecting a bad `--arch` up front rather
+/// than after the file has been read.
+fn target<'a>(
+    binary: &'a std::path::Path,
+    arch: Option<&str>,
+    json: bool,
+) -> Result<inspect::Target<'a>> {
+    let arch = match arch {
+        Some(text) => Some(
+            inspect::parse_arch(text)
+                .ok_or_else(|| anyhow::anyhow!("unknown architecture {text:?}"))?,
+        ),
+        None => None,
+    };
+    Ok(inspect::Target {
+        path: binary,
+        arch,
+        json,
+    })
+}
+
+fn open(path: &std::path::Path, arch: Option<&str>) -> Result<()> {
+    if !path.exists() {
+        anyhow::bail!("no such file: {}", path.display());
+    }
+    let arch = match arch {
+        Some(text) => Some(
+            inspect::parse_arch(text)
+                .ok_or_else(|| anyhow::anyhow!("unknown architecture {text:?}"))?,
+        ),
+        None => None,
+    };
+    let workspace =
+        redbg_engine::Workspace::open(path, &redbg_engine::LoadOptions { arch, raw: None })?;
+    redbg_tui::run(workspace)
+}
+
+fn config(action: &ConfigAction, json: bool) -> Result<()> {
+    match action {
+        ConfigAction::Print => {
+            let cfg = Config::load()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else {
+                print!("{}", cfg.to_toml()?);
+            }
+        }
+        ConfigAction::Path => {
+            let path = Config::default_path()
+                .ok_or_else(|| anyhow::anyhow!("cannot determine the home directory"))?;
+            let exists = path.exists();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema": "redbg.v1", "config_path": path, "exists": exists})
+                );
+            } else {
+                println!(
+                    "{}{}",
+                    path.display(),
+                    if exists { "" } else { "  (not present)" }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn session(action: &SessionAction, json: bool) -> Result<()> {
+    let store = Store::discover()?;
+    match action {
+        SessionAction::Ls => {
+            let sessions = store.list()?;
+            if json {
+                let ids: Vec<&str> = sessions
+                    .iter()
+                    .map(redbg_session::SessionId::as_str)
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({"schema": "redbg.v1", "sessions": ids})
+                );
+            } else if sessions.is_empty() {
+                println!("no sessions yet — open a binary to create one");
+            } else {
+                for id in &sessions {
+                    println!("{id}");
+                }
+            }
+        }
+        SessionAction::Path => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema": "redbg.v1", "store": store.root()})
+                );
+            } else {
+                println!("{}", store.root().display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where crash reports go when no session is open yet.
+fn crash_dir() -> Option<std::path::PathBuf> {
+    Store::discover().ok().map(|s| s.root().join("logs"))
+}
+
+/// Logging goes to a file by default.
+///
+/// Writing to stdout or stderr while the alternate screen is active corrupts the display,
+/// so stderr logging is opt-in via `--verbose` and is intended for CLI runs.
+fn init_logging(verbose: bool) {
+    use tracing_subscriber::{EnvFilter, fmt};
+    let filter = EnvFilter::try_from_env("REDBG_LOG")
+        .unwrap_or_else(|_| EnvFilter::new(if verbose { "info" } else { "warn" }));
+    if verbose {
+        let _ = fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+    } else {
+        // Until a session exists there is nowhere durable to log; drop records rather than
+        // risk writing escape-sequence-corrupting output to a terminal.
+        let _ = fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::sink)
+            .try_init();
+    }
+}
+
+fn report_error(e: &anyhow::Error, json: bool) {
+    if json {
+        let body = serde_json::json!({
+            "schema": "redbg.v1",
+            "error": { "code": code_of(e), "message": format!("{e}") }
+        });
+        eprintln!("{body}");
+    } else {
+        eprintln!("\x1b[31merror\x1b[0m: {e}");
+        if let Some(hint) = e
+            .downcast_ref::<redbg_model::RedbgError>()
+            .and_then(redbg_model::RedbgError::hint)
+        {
+            eprintln!("  \x1b[2mhint: {hint}\x1b[0m");
+        }
+    }
+}
+
+fn code_of(e: &anyhow::Error) -> String {
+    e.downcast_ref::<redbg_model::RedbgError>()
+        .map_or_else(|| "io".to_string(), |r| r.code().to_string())
+}
+
+fn exit_status(e: &anyhow::Error) -> u8 {
+    let status = e
+        .downcast_ref::<redbg_model::RedbgError>()
+        .map_or(1, redbg_model::RedbgError::exit_status);
+    u8::try_from(status).unwrap_or(1)
+}

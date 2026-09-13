@@ -1,0 +1,20 @@
+[package]
+name = "redbg-binfmt"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "Object-file loading: ELF, PE, Mach-O (incl. fat), and raw blobs."
+
+[dependencies]
+redbg-model = { workspace = true }
+memmap2 = { workspace = true }
+thiserror = { workspace = true }
+goblin = { workspace = true }
+rustc-demangle = "0.1.28"
+cpp_demangle = "0.5.1"
+
+[lints]
+workspace = true

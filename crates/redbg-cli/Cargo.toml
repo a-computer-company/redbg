@@ -1,0 +1,33 @@
+[package]
+name = "redbg-cli"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "redbg — a fast terminal UI for reverse engineering"
+
+[[bin]]
+name = "redbg"
+path = "src/main.rs"
+
+[dependencies]
+redbg-engine  = { workspace = true }
+redbg-model   = { workspace = true }
+redbg-extern  = { workspace = true }
+redbg-session = { workspace = true }
+redbg-tui     = { workspace = true }
+anyhow             = { workspace = true }
+clap               = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-appender   = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

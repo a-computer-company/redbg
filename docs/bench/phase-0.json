@@ -1,0 +1,5 @@
+{
+  "addr_contains": 0.5,
+  "addr_offset_of": 0.5,
+  "addr_saturating_offset": 0.5
+}

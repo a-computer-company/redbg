@@ -1,0 +1,29 @@
+# cargo-deny configuration. Run with `cargo deny check`.
+#
+# This tool eats untrusted input from the internet, so its dependency tree is part of its
+# attack surface. Advisories are errors, not warnings.
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Permissive only. A copyleft dependency would change what users can do with redbg.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

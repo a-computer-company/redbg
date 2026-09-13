@@ -1,0 +1,21 @@
+[package]
+name = "redbg-analysis"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "Tiered analysis: functions, xrefs, strings, entropy, data flow, packing."
+
+[dependencies]
+redbg-model = { workspace = true }
+redbg-index = { workspace = true }
+redbg-disasm = { workspace = true }
+redbg-binfmt = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+serde.workspace = true
+
+[lints]
+workspace = true

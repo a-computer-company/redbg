@@ -1,0 +1,22 @@
+[package]
+name = "redbg-extern"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "External tool providers: Ghidra, Binary Ninja, IDA, radare2, binwalk, upx."
+
+[dependencies]
+redbg-model = { workspace = true }
+# The assembler hands back an object file; reading `.text` out of it is part of reading
+# the tool's result, the same as parsing Ghidra's JSON lines.
+goblin = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

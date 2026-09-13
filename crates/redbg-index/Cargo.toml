@@ -1,0 +1,24 @@
+[package]
+name = "redbg-index"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "The hot index: rank/select instruction bitmap, CSR xrefs, arenas, snapshots."
+
+[dependencies]
+redbg-model = { workspace = true }
+serde.workspace = true
+thiserror = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "code_index"
+harness = false
+
+[lints]
+workspace = true

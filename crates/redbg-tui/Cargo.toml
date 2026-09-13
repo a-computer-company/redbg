@@ -1,0 +1,21 @@
+[package]
+name = "redbg-tui"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "The terminal frontend."
+
+[dependencies]
+redbg-engine = { workspace = true }
+redbg-model = { workspace = true }
+crossterm = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+ratatui = { workspace = true }
+redbg-index.workspace = true
+
+[lints]
+workspace = true

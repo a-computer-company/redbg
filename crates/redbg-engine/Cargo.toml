@@ -1,0 +1,27 @@
+[package]
+name = "redbg-engine"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+description = "The engine: workspace, job scheduler, event bus, and the command registry."
+
+[dependencies]
+redbg-model = { workspace = true }
+redbg-index = { workspace = true }
+redbg-disasm = { workspace = true }
+redbg-binfmt = { workspace = true }
+redbg-analysis = { workspace = true }
+redbg-session = { workspace = true }
+redbg-extern = { workspace = true }
+crossbeam-channel = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+blake3.workspace = true
+regex = { workspace = true }
+memchr = { workspace = true }
+
+[lints]
+workspace = true

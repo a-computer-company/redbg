@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+publish = false
+description = "Repository automation: ci, fixtures, doctor, docs, bench, release"
+
+[dependencies]
+redbg-extern = { workspace = true }
+anyhow = { workspace = true }
+clap   = { workspace = true }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# xtask is a development tool, not shipped code: the documentation lints that matter for the
+# library crates only add noise here.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"

@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members  = ["crates/*", "xtask"]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.88"
+license      = "MIT OR Apache-2.0"
+repository   = "https://github.com/joshterrill/redbg"
+authors      = ["Josh Terrill"]
+
+# Shared dependency versions. Member crates use `dep = { workspace = true }`.
+[workspace.dependencies]
+redbg-model = { path = "crates/redbg-model", version = "0.1.0" }
+redbg-binfmt = { path = "crates/redbg-binfmt", version = "0.1.0" }
+redbg-disasm = { path = "crates/redbg-disasm", version = "0.1.0" }
+redbg-index = { path = "crates/redbg-index", version = "0.1.0" }
+redbg-analysis = { path = "crates/redbg-analysis", version = "0.1.0" }
+redbg-session = { path = "crates/redbg-session", version = "0.1.0" }
+redbg-extern = { path = "crates/redbg-extern", version = "0.1.0" }
+redbg-engine = { path = "crates/redbg-engine", version = "0.1.0" }
+redbg-tui = { path = "crates/redbg-tui", version = "0.1.0" }
+
+anyhow              = "1"
+thiserror           = "2"
+serde               = { version = "1", features = ["derive"] }
+serde_json          = "1"
+toml                = "0.9"
+tracing             = "0.1"
+tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
+tracing-appender    = "0.2"
+clap                = { version = "4", features = ["derive", "wrap_help"] }
+blake3              = "1"
+memmap2             = "0.9"
+goblin              = "0.10.7"
+crossbeam-channel   = "0.5"
+rayon               = "1"
+smallvec            = { version = "1", features = ["union"] }
+crossterm           = "0.29"
+ratatui             = "0.30"
+criterion           = "0.7"
+regex               = "1"
+memchr              = "2"
+
+# The lint policy from PLAN.md §3 Law 7. Parsing crates tighten this further in their own
+# `[lints]` table; nothing here may be relaxed without an ADR.
+[workspace.lints.rust]
+unsafe_code                = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub            = "warn"
+
+[workspace.lints.clippy]
+pedantic          = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+must_use_candidate      = "allow"
+# Law 7: never panic on untrusted input.
+unwrap_used       = "deny"
+expect_used       = "deny"
+panic             = "deny"
+indexing_slicing  = "deny"
+todo              = "warn"
+
+[profile.release]
+opt-level     = 3
+lto           = "thin"
+codegen-units = 1
+panic         = "unwind"   # we catch worker panics; abort would kill the UI (Law 3)
+debug         = 1          # keep symbols: this is a debugger, profile it honestly
+
+# Analysis is unusably slow in a debug build; optimise dependencies even in dev.
+[profile.dev.package."*"]
+opt-level = 2
