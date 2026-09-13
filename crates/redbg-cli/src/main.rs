@@ -7,6 +7,7 @@
 mod annotate;
 mod doctor;
 mod inspect;
+mod mcp;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -44,6 +45,7 @@ struct Cli {
 enum Cmd {
     /// Show a binary's format, architecture, entry point and sections.
     Info {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Which slice of a universal binary to read: `x86_64`, `aarch64`, ...
         #[arg(long)]
@@ -51,6 +53,7 @@ enum Cmd {
     },
     /// Disassemble instructions.
     Disasm {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Where to start: an address, a symbol, a section name, or `entry`.
         #[arg(long, short = 'a')]
@@ -61,11 +64,13 @@ enum Cmd {
         /// Show raw instruction bytes.
         #[arg(long, short = 'b')]
         bytes: bool,
+        /// Which slice of a universal binary to open: `x86_64`, `aarch64`, ...
         #[arg(long)]
         arch: Option<String>,
     },
     /// List discovered functions, with cross-reference counts.
     Functions {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Only functions whose name contains this.
         #[arg(long)]
@@ -73,7 +78,9 @@ enum Cmd {
     },
     /// List extracted strings.
     Strings {
+        /// The binary to work on.
         binary: std::path::PathBuf,
+        /// Shortest run of printable characters to report.
         #[arg(long, default_value_t = 4)]
         min: usize,
         /// Only strings containing this.
@@ -82,6 +89,7 @@ enum Cmd {
     },
     /// List cross-references, in either direction.
     Xrefs {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// What references this address, symbol, or function.
         #[arg(long, short = 't', conflicts_with = "from")]
@@ -93,11 +101,13 @@ enum Cmd {
         /// Only references of this kind: call, jump, read, write, pointer.
         #[arg(long, short = 'k')]
         kind: Option<String>,
+        /// Most references to return.
         #[arg(long, default_value_t = 256)]
         limit: usize,
     },
     /// List imported and exported symbols.
     Symbols {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Only imports, or only exports. Both by default.
         #[arg(long, value_parser = ["import", "export", "all"], default_value = "all")]
@@ -111,10 +121,12 @@ enum Cmd {
     },
     /// Dump bytes at an address.
     Bytes {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Address, symbol, or expression. Defaults to the entry point.
         #[arg(long, short = 'a')]
         at: Option<String>,
+        /// How many bytes to read.
         #[arg(long, short = 'n', default_value_t = 256)]
         len: usize,
         /// `hex` is a dump with ASCII, `raw` writes the bytes themselves to stdout, `c` and
@@ -144,6 +156,7 @@ enum Cmd {
     },
     /// Decompile to pseudocode, using the cache when it is warm.
     Decompile {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Only the function covering this address, symbol, or expression.
         #[arg(long, short = 'f')]
@@ -160,6 +173,7 @@ enum Cmd {
     },
     /// Extract the files binwalk found embedded in a binary.
     Extract {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Where to put them. Defaults to the session's `extracted` directory.
         #[arg(long, short = 'o')]
@@ -170,6 +184,7 @@ enum Cmd {
     /// A prefix picks the scope: `sym:` `str:` `bytes:` `insn:` `call:`, and `re:` makes
     /// the rest a regex. With no prefix it searches rendered disassembly.
     Search {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// The query, e.g. `sym:acl`, `bytes:de ad ?? ef`, `re:^b\.(gt|lt)`.
         #[arg(long, short = 'q')]
@@ -177,17 +192,31 @@ enum Cmd {
         /// Where to start scanning disassembly; the rest wraps back to here.
         #[arg(long)]
         from: Option<String>,
+        /// Most results to return.
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
     /// Scan for embedded files with binwalk, and report entropy.
-    Carve { binary: std::path::PathBuf },
+    Carve {
+        /// The binary to work on.
+        binary: std::path::PathBuf,
+    },
     /// Report which external tools are present and what degrades without each.
     Doctor,
     /// Inspect configuration.
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Print a tool manifest describing every command, for an LLM or an MCP client.
+    ///
+    /// Generated from this binary's own argument definitions, so it is never out of date:
+    /// regenerate it after adding a command and the new command is in it, with its doc
+    /// comment as its description.
+    Mcp {
+        /// Print it on one line instead of indented.
+        #[arg(long)]
+        compact: bool,
     },
     /// Inspect the session store.
     Session {
@@ -204,6 +233,7 @@ enum MarkAction {
     /// List them, in address order.
     #[command(alias = "ls")]
     List {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Only ones whose text contains this.
         #[arg(long)]
@@ -212,6 +242,7 @@ enum MarkAction {
     /// Create or replace one.
     #[command(alias = "add")]
     Set {
+        /// The binary to work on.
         binary: std::path::PathBuf,
         /// Address, symbol, or expression such as `main+0x10`.
         #[arg(long, short = 'a')]
@@ -223,7 +254,9 @@ enum MarkAction {
     /// Remove one.
     #[command(aliases = ["remove", "delete", "del"])]
     Rm {
+        /// The binary to work on.
         binary: std::path::PathBuf,
+        /// Address, symbol, or expression such as `main+0x10`.
         #[arg(long, short = 'a')]
         at: String,
     },
@@ -365,6 +398,7 @@ fn run(cli: &Cli) -> Result<()> {
             inspect::carve(&t)
         }
         Some(Cmd::Doctor) => doctor::run(cli.json),
+        Some(Cmd::Mcp { compact }) => mcp::manifest(!compact),
         Some(Cmd::Config { action }) => config(action, cli.json),
         Some(Cmd::Session { action }) => session(action, cli.json),
         None => {
