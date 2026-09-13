@@ -20,27 +20,41 @@ Ordered by what blocks the most other work.
 | Listing | `redbg disasm --at --count --bytes` |
 | Functions panel | `redbg functions --filter` |
 | Strings panel | `redbg strings --min --filter` |
-| Cross-references | `redbg xrefs --to` |
+| Cross-references | `redbg xrefs --to --from --kind --limit` |
+| Imports & exports (Image tab) | `redbg symbols --kind --filter --by-name` |
+| Hex view | `redbg bytes --at --len --format --width` |
+| Bookmarks | `redbg bookmark list\|add\|rm --at --text` |
+| Comments | `redbg comment list\|set\|rm --at --text` |
+| Renames | `redbg name list\|set\|rm --at --text` |
+| Pseudocode | `redbg decompile --func --provider --refresh --list` |
+| Extract | `redbg extract --out` |
 | Carve tab + entropy | `redbg carve` |
 | Ctrl-F find / filter | `redbg search -q --from --limit` |
 | Tool survey | `redbg doctor` |
 | Config, sessions | `redbg config`, `redbg session` |
 
+The write commands share the session store with the TUI: a bookmark added by a script is on
+screen the next time the binary is opened, and one added in the TUI is listed by the CLI.
+
 ### What is missing
 
-- **`redbg bytes --at --len [--format hex|raw|c]`** — the hex view has no CLI form.
-- **`redbg decompile --func <addr|name> [--provider]`** — pseudocode is TUI-only. The cache
-  exists; nothing exposes it.
-- **Marks**: `redbg bookmark list|add|rm`, `redbg comment list|set|rm`, `redbg name set|rm`.
-  All three are persisted in SQLite already and readable from another process today, so this
-  is plumbing rather than design.
-- **`redbg rename --at <addr> --name <s>`**.
-- **`redbg extract`** — binwalk extraction is TUI-only.
+- **Patching** — `Space` in the TUI edits an instruction; there is no `redbg patch`. Worth
+  doing *after* the copy-on-write question below is settled, so the CLI does not have to
+  invent its own answer to "which file am I writing".
 - **`redbg entropy [--window N]`** — currently only folded into `carve`.
 - **`redbg resolve <expr>`** — the address grammar (`0x1000`, `main`, `.text`, `entry`) has
   no standalone command, so a script cannot ask "where is `main`".
-- **`redbg xrefs --from`** — only `--to` exists; the engine supports both directions.
 - **`redbg functions --sort name|addr|size|refs`** — the panel sorts, the CLI does not.
+- **Raw mode** — `LoadOptions::raw` exists and the TUI cannot reach it either, so
+  `redbg extract` on a headerless firmware image fails at load rather than carving it.
+- **Operand number formats, register dataflow, undo/redo** — TUI-only, and deliberately so
+  for now: they are gestures rather than queries.
+
+### Still no command registry
+
+PLAN.md §3 Law 2 says one registry that the TUI binds keys to and the CLI dispatches to.
+There is not one. The parity above was restored by hand and will drift again the next time a
+feature lands with a key binding and no command, which is exactly how it drifted before.
 
 ### What is *wrong*, not merely missing
 

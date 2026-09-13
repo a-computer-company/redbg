@@ -96,6 +96,20 @@ impl Decompilations {
         self.state = DecompStateStore::Ready { provider };
     }
 
+    /// Take a finished run directly, for a caller that ran the provider itself.
+    ///
+    /// The TUI starts a background job and collects it in `poll`; a one-shot command has no
+    /// reason to spawn a thread and wait for it.
+    pub fn adopt(&mut self, results: Decompiled, provider: &'static str) {
+        self.results = results;
+        self.state = DecompStateStore::Ready { provider };
+    }
+
+    /// Every function that was decompiled, in address order.
+    pub fn all(&self) -> impl Iterator<Item = &redbg_extern::Decompilation> {
+        self.results.values()
+    }
+
     /// Everything produced, for writing to the cache.
     pub fn entries(&self) -> Vec<redbg_session::CachedCode> {
         self.results

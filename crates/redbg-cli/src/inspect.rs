@@ -223,7 +223,7 @@ pub(crate) fn disasm(target: &Target<'_>, args: &DisasmArgs<'_>) -> Result<()> {
     Ok(())
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
@@ -355,25 +355,62 @@ pub(crate) fn strings(target: &Target<'_>, min_len: usize, filter: Option<&str>)
     Ok(())
 }
 
-pub(crate) fn xrefs(target: &Target<'_>, to: &str) -> Result<()> {
+pub(crate) fn xrefs(
+    target: &Target<'_>,
+    to: Option<&str>,
+    from: Option<&str>,
+    kind: Option<&str>,
+    limit: usize,
+) -> Result<()> {
     let doc = load(target)?;
-    let va = doc.resolve(to)?;
-    let refs: Vec<_> = doc.xrefs().to(va).collect();
+    // Neither direction given means "what references the entry point", which is the
+    // question `--to` alone answered before and the one a bare invocation should keep.
+    let (query, outgoing) = match (to, from) {
+        (_, Some(from)) => (from, true),
+        (Some(to), _) => (to, false),
+        (None, None) => ("entry", false),
+    };
+    let va = doc.resolve(query)?;
+    let wanted = match kind {
+        Some(text) => Some(parse_ref_kind(text).ok_or_else(|| {
+            anyhow::anyhow!("unknown reference kind {text:?}; try call, jump, read, write, pointer")
+        })?),
+        None => None,
+    };
+
+    // The limit is on what comes back, not on what is looked at: `references` returns both
+    // directions interleaved, so capping before the filter can return an empty list while
+    // the direction asked for has plenty.
+    let want = if outgoing {
+        redbg_engine::Direction::Out
+    } else {
+        redbg_engine::Direction::In
+    };
+    let refs: Vec<_> = doc
+        .references(va, limit.saturating_mul(4).max(1024))
+        .into_iter()
+        .filter(|r| r.direction == want)
+        .filter(|r| wanted.is_none_or(|k| r.kind == k))
+        .take(limit)
+        .collect();
 
     if target.json {
         let items: Vec<_> = refs
             .iter()
             .map(|r| {
                 serde_json::json!({
-                    "from": format!("{:#x}", r.addr.raw()),
+                    "addr": format!("{:#x}", r.addr.raw()),
                     "kind": r.kind,
+                    "direction": if outgoing { "out" } else { "in" },
+                    "name": doc.label_at(r.addr),
                     "function": doc.function_name_at(r.addr),
                 })
             })
             .collect();
         let body = serde_json::json!({
             "schema": "redbg.v1",
-            "to": format!("{:#x}", va.raw()),
+            "of": format!("{:#x}", va.raw()),
+            "direction": if outgoing { "out" } else { "in" },
             "xrefs": items,
         });
         println!("{}", serde_json::to_string_pretty(&body)?);
@@ -382,24 +419,40 @@ pub(crate) fn xrefs(target: &Target<'_>, to: &str) -> Result<()> {
 
     let dim = "\x1b[2m";
     let off = "\x1b[0m";
+    let heading = if outgoing {
+        "references from"
+    } else {
+        "references to"
+    };
     if refs.is_empty() {
-        println!("nothing references {va}");
+        println!("no {heading} {va}");
         return Ok(());
     }
-    println!("{dim}references to {va}:{off}");
+    println!("{dim}{heading} {va}:{off}");
     for r in &refs {
-        let context = doc.function_name_at(r.addr).unwrap_or_default();
         println!(
-            "{:>18}  {:?}  {dim}{}{off}",
+            "{:>18}  {:<8}  {:<28}  {dim}{}{off}",
             format!("{:#x}", r.addr.raw()),
-            r.kind,
-            context
+            format!("{:?}", r.kind).to_lowercase(),
+            doc.label_at(r.addr).unwrap_or_default(),
+            doc.function_name_at(r.addr).unwrap_or_default()
         );
     }
     Ok(())
 }
 
-/// `redbg search` — the same engine the TUI's Ctrl-F drives (Law 2).
+fn parse_ref_kind(text: &str) -> Option<redbg_model::RefKind> {
+    use redbg_model::RefKind;
+    match text.to_ascii_lowercase().as_str() {
+        "call" => Some(RefKind::Call),
+        "jump" | "jmp" => Some(RefKind::Jump),
+        "read" => Some(RefKind::Read),
+        "write" => Some(RefKind::Write),
+        "pointer" | "ptr" => Some(RefKind::Pointer),
+        _ => None,
+    }
+}
+
 pub(crate) fn search(
     target: &Target<'_>,
     query: &str,
@@ -514,5 +567,326 @@ pub(crate) fn carve(target: &Target<'_>) -> Result<()> {
     if findings.is_empty() {
         println!("nothing embedded found");
     }
+    Ok(())
+}
+
+/// `redbg symbols` — what the binary imports and what it offers.
+///
+/// These are the system surface: every libc call and every framework entry point a program
+/// reaches for, which is often the fastest read on what it actually does.
+pub(crate) fn symbols(
+    target: &Target<'_>,
+    kind: &str,
+    filter: Option<&str>,
+    by_name: bool,
+) -> Result<()> {
+    let doc = load(target)?;
+    let mut found: Vec<_> = doc
+        .linked_symbols()
+        .filter(|s| match kind {
+            "import" => s.is_import,
+            "export" => s.is_export,
+            _ => true,
+        })
+        .map(|s| (s, doc.name_at(s.va).unwrap_or_else(|| s.display_name())))
+        .filter(|(_, name)| filter.is_none_or(|q| name.contains(q)))
+        .collect();
+    if by_name {
+        found.sort_by(|(_, a), (_, b)| a.cmp(b));
+    }
+
+    if target.json {
+        let items: Vec<_> = found
+            .iter()
+            .map(|(s, name)| {
+                serde_json::json!({
+                    "va": (s.va.raw() != 0).then(|| format!("{:#x}", s.va.raw())),
+                    "name": name,
+                    "raw_name": s.name,
+                    "kind": if s.is_import { "import" } else { "export" },
+                    "size": s.size,
+                    "xrefs_in": doc.xrefs().counts_to(s.va).total(),
+                })
+            })
+            .collect();
+        let body = serde_json::json!({"schema": "redbg.v1", "symbols": items});
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        return Ok(());
+    }
+
+    let dim = "\x1b[2m";
+    let off = "\x1b[0m";
+    println!(
+        "{dim}{:>18}  {:<7} {:<40} {:>6} {:>5}{off}",
+        "address", "kind", "name", "size", "→in"
+    );
+    for (s, name) in &found {
+        // An import with no address is one the indirect symbol table did not name; a bare
+        // zero would read as an address it does not have.
+        let address = if s.va.raw() == 0 {
+            String::new()
+        } else {
+            format!("{:#x}", s.va.raw())
+        };
+        println!(
+            "{:>18}  {:<7} {:<40} {:>6} {:>5}",
+            address,
+            if s.is_import { "import" } else { "export" },
+            truncate(name, 40),
+            s.size.map_or_else(|| "-".into(), |n| n.to_string()),
+            doc.xrefs().counts_to(s.va).total()
+        );
+    }
+    println!("\n{dim}{} symbols{off}", found.len());
+    Ok(())
+}
+
+/// `redbg bytes` — the hex view, in whichever shape the caller needs it.
+pub(crate) fn bytes(
+    target: &Target<'_>,
+    at: Option<&str>,
+    len: usize,
+    format: &str,
+    width: usize,
+) -> Result<()> {
+    let doc = load(target)?;
+    let va = match at {
+        Some(text) => doc.resolve(text)?,
+        None => doc
+            .start_address()
+            .ok_or_else(|| anyhow::anyhow!("nothing mapped, and no --at given"))?,
+    };
+    let raw = doc.image().read_slice(va, len)?.to_vec();
+    let width = width.clamp(1, 64);
+
+    match format {
+        // Straight to stdout, so it can be piped into a file or another tool. Nothing else
+        // is printed: a stray heading would corrupt the bytes.
+        "raw" => {
+            use std::io::Write as _;
+            std::io::stdout().write_all(&raw)?;
+            return Ok(());
+        }
+        "c" | "rust" => {
+            let body = raw.iter().fold(String::new(), |mut acc, b| {
+                use std::fmt::Write as _;
+                let _ = write!(acc, "0x{b:02x}, ");
+                acc
+            });
+            let body = body.trim_end_matches(", ");
+            if format == "c" {
+                println!(
+                    "unsigned char data_{:x}[{}] = {{ {body} }};",
+                    va.raw(),
+                    raw.len()
+                );
+            } else {
+                println!("const DATA_{:X}: [u8; {}] = [{body}];", va.raw(), raw.len());
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    if target.json {
+        let hex = raw.iter().fold(String::new(), |mut acc, b| {
+            use std::fmt::Write as _;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
+        let body = serde_json::json!({
+            "schema": "redbg.v1",
+            "at": format!("{:#x}", va.raw()),
+            "len": raw.len(),
+            "bytes": hex,
+        });
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        return Ok(());
+    }
+
+    let dim = "\x1b[2m";
+    let off = "\x1b[0m";
+    for (row, chunk) in raw.chunks(width).enumerate() {
+        let addr = va.offset(u64::try_from(row * width).unwrap_or(0));
+        let hex = chunk
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ascii: String = chunk
+            .iter()
+            .map(|b| {
+                if b.is_ascii_graphic() || *b == b' ' {
+                    *b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        println!(
+            "{dim}{:>18}{off}  {:<w$}  {dim}{ascii}{off}",
+            format!("{:#x}", addr.raw()),
+            hex,
+            w = width * 3
+        );
+    }
+    Ok(())
+}
+
+pub(crate) struct DecompileArgs<'a> {
+    pub func: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub refresh: bool,
+    pub list: bool,
+}
+
+/// `redbg decompile` — pseudocode, from the cache when it is warm.
+///
+/// The cache is the whole point: a decompiler run costs seconds to minutes, and the answer
+/// does not change for a fixed binary and tool version. A script asking about twenty
+/// functions should pay for one run, not twenty.
+pub(crate) fn decompile(target: &Target<'_>, args: &DecompileArgs<'_>) -> Result<()> {
+    let mut doc = load(target)?;
+    let name = args.provider.map_or_else(
+        || {
+            redbg_session::Config::load()
+                .map_or_else(|_| "ghidra".into(), |c| c.external.decompiler)
+        },
+        ToString::to_string,
+    );
+    let version = redbg_engine::provider_version(&name);
+
+    let mut decomp = redbg_engine::Decompilations::default();
+    let cached = doc.cached_pseudocode(&name, &version);
+    let leaked: &'static str = Box::leak(name.clone().into_boxed_str());
+    if !cached.is_empty() && !args.refresh {
+        decomp.load_cached(cached, leaked);
+    } else {
+        // Law 9: the provider that was asked for, or an error naming it. Never another.
+        let provider = redbg_engine::provider_by_name(&name)?;
+        if let Some(why) = provider.unavailable() {
+            anyhow::bail!("{name}: {why}");
+        }
+        let work = doc.work_dir().join("decompiler");
+        let binary = doc.decompiler_input(&work)?;
+        let produced = provider.decompile_all(&binary, &work)?;
+        decomp.adopt(produced, leaked);
+        let entries = decomp.entries();
+        doc.cache_pseudocode(&name, &version, &entries)?;
+    }
+
+    if args.list {
+        return list_decompiled(&doc, &decomp, &name, target.json);
+    }
+
+    let Some(func) = args.func else {
+        anyhow::bail!("say which function with --func, or pass --list to see them all");
+    };
+    let va = doc.resolve(func)?;
+    let Some(result) = decomp.covering(va.raw()) else {
+        anyhow::bail!("{name} did not decompile anything covering {va}; --list shows what it did");
+    };
+    // Rewritten into redbg's naming, so a name read here can be searched for in the
+    // listing and vice versa.
+    let code = redbg_engine::rewrite_names(&result.code, &|addr| doc.label_at(Va(addr)));
+    let title = doc
+        .name_at(Va(result.va))
+        .unwrap_or(&result.name)
+        .to_string();
+
+    if target.json {
+        let body = serde_json::json!({
+            "schema": "redbg.v1",
+            "provider": name,
+            "version": version,
+            "va": format!("{:#x}", result.va),
+            "name": title,
+            "size": result.size,
+            "code": code,
+        });
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        return Ok(());
+    }
+    println!("\x1b[2m// {title} \u{b7} {name} {version}\x1b[0m");
+    println!("{code}");
+    Ok(())
+}
+
+fn list_decompiled(
+    doc: &Document,
+    decomp: &redbg_engine::Decompilations,
+    provider: &str,
+    json: bool,
+) -> Result<()> {
+    let mut rows: Vec<_> = decomp
+        .all()
+        .map(|d| {
+            let name = doc
+                .name_at(Va(d.va))
+                .map_or_else(|| d.name.clone(), ToString::to_string);
+            (d.va, name, d.size, d.code.lines().count())
+        })
+        .collect();
+    rows.sort_by_key(|(va, ..)| *va);
+
+    if json {
+        let items: Vec<_> = rows
+            .iter()
+            .map(|(va, name, size, lines)| {
+                serde_json::json!({
+                    "va": format!("{va:#x}"), "name": name, "size": size, "lines": lines,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "schema": "redbg.v1", "provider": provider, "functions": items,
+        });
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        return Ok(());
+    }
+    let dim = "\x1b[2m";
+    let off = "\x1b[0m";
+    println!(
+        "{dim}{:>18}  {:<40} {:>6} {:>6}{off}",
+        "address", "name", "size", "lines"
+    );
+    for (va, name, size, lines) in &rows {
+        println!(
+            "{:>18}  {:<40} {:>6} {:>6}",
+            format!("{va:#x}"),
+            truncate(name, 40),
+            size,
+            lines
+        );
+    }
+    println!(
+        "\n{dim}{} functions decompiled by {provider}{off}",
+        rows.len()
+    );
+    Ok(())
+}
+
+/// `redbg extract` — write out what binwalk found embedded.
+pub(crate) fn extract(target: &Target<'_>, out: Option<&std::path::Path>) -> Result<()> {
+    let doc = load(target)?;
+    let files = match out {
+        Some(dir) => doc.extract_into(dir)?,
+        None => doc.extract()?,
+    };
+
+    if target.json {
+        let items: Vec<_> = files.iter().map(|p| p.display().to_string()).collect();
+        let body = serde_json::json!({"schema": "redbg.v1", "extracted": items});
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        return Ok(());
+    }
+    if files.is_empty() {
+        println!("binwalk extracted nothing");
+        return Ok(());
+    }
+    for path in &files {
+        println!("{}", path.display());
+    }
+    println!("\n\x1b[2m{} file(s)\x1b[0m", files.len());
     Ok(())
 }

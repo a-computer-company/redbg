@@ -479,7 +479,16 @@ impl Document {
     /// Extract embedded files into the session, returning what was written.
     pub fn extract(&self) -> Result<Vec<PathBuf>> {
         let into = self.work_dir().join("extracted");
-        redbg_extern::Binwalk::discover().extract(self.image.path(), &into)
+        self.extract_into(&into)
+    }
+
+    /// Extract into a directory of the caller's choosing.
+    ///
+    /// The session's own directory is the right default — carved files belong with the
+    /// binary they came out of — but a script writing somewhere specific should not have to
+    /// go and find them afterwards.
+    pub fn extract_into(&self, into: &Path) -> Result<Vec<PathBuf>> {
+        redbg_extern::Binwalk::discover().extract(self.image.path(), into)
     }
 
     /// Everything the user has written down at an address.

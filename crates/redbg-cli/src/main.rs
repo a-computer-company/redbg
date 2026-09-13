@@ -4,6 +4,7 @@
 //! the panic policy, and hands off. Every capability lives in the engine and is reachable
 //! from both the TUI and the CLI.
 
+mod annotate;
 mod doctor;
 mod inspect;
 
@@ -79,12 +80,90 @@ enum Cmd {
         #[arg(long)]
         filter: Option<String>,
     },
-    /// List what references an address.
+    /// List cross-references, in either direction.
     Xrefs {
         binary: std::path::PathBuf,
-        /// The address, symbol, or function to look up.
-        #[arg(long, short = 't')]
-        to: String,
+        /// What references this address, symbol, or function.
+        #[arg(long, short = 't', conflicts_with = "from")]
+        to: Option<String>,
+        /// What this address references. For a function entry this is the whole body's
+        /// outgoing references, which is what "this function calls" means.
+        #[arg(long, short = 'f')]
+        from: Option<String>,
+        /// Only references of this kind: call, jump, read, write, pointer.
+        #[arg(long, short = 'k')]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 256)]
+        limit: usize,
+    },
+    /// List imported and exported symbols.
+    Symbols {
+        binary: std::path::PathBuf,
+        /// Only imports, or only exports. Both by default.
+        #[arg(long, value_parser = ["import", "export", "all"], default_value = "all")]
+        kind: String,
+        /// Only symbols whose name contains this.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Sort by name instead of by address.
+        #[arg(long)]
+        by_name: bool,
+    },
+    /// Dump bytes at an address.
+    Bytes {
+        binary: std::path::PathBuf,
+        /// Address, symbol, or expression. Defaults to the entry point.
+        #[arg(long, short = 'a')]
+        at: Option<String>,
+        #[arg(long, short = 'n', default_value_t = 256)]
+        len: usize,
+        /// `hex` is a dump with ASCII, `raw` writes the bytes themselves to stdout, `c` and
+        /// `rust` emit a source literal ready to paste.
+        #[arg(long, value_parser = ["hex", "raw", "c", "rust"], default_value = "hex")]
+        format: String,
+        /// Bytes per row in the hex dump.
+        #[arg(long, default_value_t = 16)]
+        width: usize,
+    },
+    /// View, add and remove bookmarks.
+    Bookmark {
+        #[command(subcommand)]
+        action: MarkAction,
+    },
+    /// View, set and remove comments.
+    Comment {
+        #[command(subcommand)]
+        action: MarkAction,
+    },
+    /// View, set and remove the names you have given addresses.
+    ///
+    /// Removing a name restores whatever redbg called the address before it.
+    Name {
+        #[command(subcommand)]
+        action: MarkAction,
+    },
+    /// Decompile to pseudocode, using the cache when it is warm.
+    Decompile {
+        binary: std::path::PathBuf,
+        /// Only the function covering this address, symbol, or expression.
+        #[arg(long, short = 'f')]
+        func: Option<String>,
+        /// Which decompiler. The configured one by default; never silently substituted.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Decompile again even if the session has a cached answer.
+        #[arg(long)]
+        refresh: bool,
+        /// List what is decompiled instead of printing code.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Extract the files binwalk found embedded in a binary.
+    Extract {
+        binary: std::path::PathBuf,
+        /// Where to put them. Defaults to the session's `extracted` directory.
+        #[arg(long, short = 'o')]
+        out: Option<std::path::PathBuf>,
     },
     /// Search names, strings, bytes or disassembly.
     ///
@@ -114,6 +193,39 @@ enum Cmd {
     Session {
         #[command(subcommand)]
         action: SessionAction,
+    },
+}
+
+/// Bookmarks, comments and names differ only in what the text means, so they take the same
+/// arguments. `set` creates or replaces; `rm` removes, which for a name restores whatever
+/// redbg called the address before it.
+#[derive(Subcommand)]
+enum MarkAction {
+    /// List them, in address order.
+    #[command(alias = "ls")]
+    List {
+        binary: std::path::PathBuf,
+        /// Only ones whose text contains this.
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Create or replace one.
+    #[command(alias = "add")]
+    Set {
+        binary: std::path::PathBuf,
+        /// Address, symbol, or expression such as `main+0x10`.
+        #[arg(long, short = 'a')]
+        at: String,
+        /// The label, the comment body, or the new name.
+        #[arg(long, short = 't')]
+        text: String,
+    },
+    /// Remove one.
+    #[command(aliases = ["remove", "delete", "del"])]
+    Rm {
+        binary: std::path::PathBuf,
+        #[arg(long, short = 'a')]
+        at: String,
     },
 }
 
@@ -149,6 +261,9 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// One arm per command, which is what a dispatcher is. Splitting it would only move the
+/// arms somewhere else and put a hop between the command and what it calls.
+#[allow(clippy::too_many_lines)]
 fn run(cli: &Cli) -> Result<()> {
     match &cli.cmd {
         Some(Cmd::Info { binary, arch }) => {
@@ -182,9 +297,59 @@ fn run(cli: &Cli) -> Result<()> {
             let t = target(binary, cli.arch.as_deref(), cli.json)?;
             inspect::strings(&t, *min, filter.as_deref())
         }
-        Some(Cmd::Xrefs { binary, to }) => {
+        Some(Cmd::Xrefs {
+            binary,
+            to,
+            from,
+            kind,
+            limit,
+        }) => {
             let t = target(binary, cli.arch.as_deref(), cli.json)?;
-            inspect::xrefs(&t, to)
+            inspect::xrefs(&t, to.as_deref(), from.as_deref(), kind.as_deref(), *limit)
+        }
+        Some(Cmd::Symbols {
+            binary,
+            kind,
+            filter,
+            by_name,
+        }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::symbols(&t, kind, filter.as_deref(), *by_name)
+        }
+        Some(Cmd::Bytes {
+            binary,
+            at,
+            len,
+            format,
+            width,
+        }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::bytes(&t, at.as_deref(), *len, format, *width)
+        }
+        Some(Cmd::Bookmark { action }) => {
+            annotate::run(action, redbg_model::MarkKind::Bookmark, cli)
+        }
+        Some(Cmd::Comment { action }) => annotate::run(action, redbg_model::MarkKind::Comment, cli),
+        Some(Cmd::Name { action }) => annotate::run(action, redbg_model::MarkKind::Name, cli),
+        Some(Cmd::Decompile {
+            binary,
+            func,
+            provider,
+            refresh,
+            list,
+        }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            let args = inspect::DecompileArgs {
+                func: func.as_deref(),
+                provider: provider.as_deref(),
+                refresh: *refresh,
+                list: *list,
+            };
+            inspect::decompile(&t, &args)
+        }
+        Some(Cmd::Extract { binary, out }) => {
+            let t = target(binary, cli.arch.as_deref(), cli.json)?;
+            inspect::extract(&t, out.as_deref())
         }
         Some(Cmd::Search {
             binary,
