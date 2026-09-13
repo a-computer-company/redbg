@@ -15,6 +15,19 @@ bookmarks one key away. Fast enough that you never wait on it, and it never lose
 Everything the TUI can do is also reachable from the command line with stable JSON output, so
 an agent can drive exactly the same capabilities a human has.
 
+## Installing
+
+```sh
+make install                    # release build → /usr/local/bin, and the MCP manifest
+make install PREFIX=~/.local    # somewhere that needs no sudo
+make help                       # every target
+```
+
+`make install` also writes a tool manifest into the session root (`~/.redbg/mcp`) describing
+every command for an LLM, and prints the client configuration to paste. See
+[mcp/README.md](mcp/README.md). `make uninstall` removes the binary and the manifest and
+leaves your sessions alone.
+
 ## Building
 
 ```sh
