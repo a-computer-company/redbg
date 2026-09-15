@@ -264,12 +264,26 @@ impl Decompilations {
 ///
 /// `PTR_` and `UNK_` are Ghidra's too. `_DAT_` is not listed: it ends in `DAT_`, so the
 /// search below finds the `DAT_` inside it and the leading underscore is simply kept.
-const GENERATED_PREFIXES: [(&str, &str); 5] = [
+///
+/// IDA's spellings need translating even where they agree with redbg's, because the address
+/// does not: IDA writes `sub_10000073F` and redbg writes `sub_10000073f`, which is enough to
+/// defeat searching for a name just read. Each width IDA distinguishes is listed, and the
+/// scan below takes the earliest match in the text, so `dword_` is never read as the
+/// `word_` inside it.
+const GENERATED_PREFIXES: [(&str, &str); 13] = [
     ("FUN_", "sub_"),
     ("LAB_", "loc_"),
     ("DAT_", "data_"),
     ("PTR_", "ptr_"),
     ("UNK_", "unk_"),
+    ("sub_", "sub_"),
+    ("loc_", "loc_"),
+    ("unk_", "unk_"),
+    ("off_", "ptr_"),
+    ("qword_", "data_"),
+    ("dword_", "data_"),
+    ("word_", "data_"),
+    ("byte_", "data_"),
 ];
 
 /// Rewrite a decompiler's generated names into redbg's.
@@ -330,15 +344,104 @@ pub fn rewrite_names(code: &str, name_of: &dyn Fn(u64) -> Option<String>) -> Str
     out
 }
 
+/// The decompilers redbg can drive, best pseudocode first.
+///
+/// This is the order the setup wizard and the settings dialog list them in, not a ladder to
+/// fall down: redbg uses the one that was chosen, or says it cannot (Law 9).
+///
+/// Only tools with a working provider appear. Binary Ninja and radare2 were listed here
+/// while their providers were planned, which meant both pickers offered a choice that could
+/// only fail at the point of use — an offer redbg cannot honour is worse than no offer. They
+/// come back when there is something behind them; `provider_by_name` still names them as
+/// planned, so a config that already says `binaryninja` gets an explanation rather than a
+/// shrug.
+pub const DECOMPILERS: [&str; 2] = ["ida", "ghidra"];
+
+/// Which provider the `external.decompiler` setting names.
+///
+/// Unset is its own answer, not a licence to guess: on a machine that has never run the
+/// setup wizard there is no chosen provider, and inventing one would be the silent
+/// substitution Law 9 exists to prevent.
+pub fn resolve_decompiler(setting: &str) -> std::result::Result<&'static str, RedbgError> {
+    // `none` is a decision, and the empty string is the absence of one. Both mean no
+    // pseudocode, and neither is a licence to pick a tool on the user's behalf.
+    if setting.is_empty() || setting == "none" {
+        return Err(RedbgError::new(
+            redbg_model::ErrorCode::ExternalUnavailable,
+            "no decompiler is configured".to_string(),
+        )
+        .with_hint("run `redbg setup` to choose one, or pass --provider"));
+    }
+    provider_by_name(setting).map(|p| p.id())
+}
+
+/// One decompiler's situation on this machine: whether redbg can drive it, and where it is.
+#[derive(Clone, Debug)]
+pub struct DecompilerStatus {
+    pub name: &'static str,
+    /// redbg has a provider for it.
+    pub supported: bool,
+    pub install: Option<PathBuf>,
+    pub version: Option<String>,
+}
+
+impl DecompilerStatus {
+    /// Whether choosing this one would actually produce pseudocode.
+    #[must_use]
+    pub const fn is_usable(&self) -> bool {
+        self.supported && self.install.is_some()
+    }
+}
+
+/// What each decompiler's situation is, in the order they are offered.
+///
+/// This is what the setup wizard shows and what it records: the user picks a tool that was
+/// found rather than typing a path, and the path is written into the config so later runs
+/// use that installation rather than searching again and possibly finding another.
+pub fn decompiler_survey() -> Vec<DecompilerStatus> {
+    DECOMPILERS
+        .into_iter()
+        .map(|name| {
+            let found = match name {
+                "ida" => redbg_extern::find_ida(),
+                "ghidra" => redbg_extern::find_ghidra(),
+                _ => None,
+            };
+            DecompilerStatus {
+                name,
+                supported: provider_by_name(name).is_ok(),
+                install: found.as_ref().map(|(p, _)| p.clone()),
+                version: found.map(|(_, v)| v).filter(|v| !v.is_empty()),
+            }
+        })
+        .collect()
+}
+
+/// Build the configured provider, using the installation the setup wizard recorded.
+///
+/// A recorded path that has since moved is reported as such rather than quietly replaced by
+/// whatever discovery can still find: the setting would then not be doing what it says.
+pub fn provider_for(
+    name: &str,
+    external: &redbg_session::External,
+) -> std::result::Result<Box<dyn Decompiler + Send>, RedbgError> {
+    match (name, external.ida_dir.clone(), external.ghidra_dir.clone()) {
+        ("ida", Some(dir), _) => Ok(Box::new(redbg_extern::Ida::at(dir))),
+        ("ghidra", _, Some(dir)) => Ok(Box::new(redbg_extern::Ghidra::at(dir))),
+        _ => provider_by_name(name),
+    }
+}
+
 /// Build a provider by name, rejecting anything not implemented rather than substituting.
 pub fn provider_by_name(name: &str) -> std::result::Result<Box<dyn Decompiler + Send>, RedbgError> {
     match name {
         "ghidra" => Ok(Box::new(redbg_extern::Ghidra::discover())),
+        "ida" => Ok(Box::new(redbg_extern::Ida::discover())),
         other => Err(RedbgError::new(
             redbg_model::ErrorCode::Unsupported,
             format!("no decompiler provider named {other:?} yet"),
         )
-        .with_hint("ghidra is implemented; binaryninja, ida and radare2 are planned")),
+        .with_hint("ghidra and ida are implemented; binaryninja and radare2 are planned")),
     }
 }
 
@@ -517,6 +620,44 @@ mod tests {
     }
 
     #[test]
+    fn idas_names_are_rewritten_too() {
+        // IDA already spells code names redbg's way, but in upper-case hex, which is
+        // enough that a name read in the pseudocode pane cannot be searched for in the
+        // listing.
+        let names = |addr: u64| match addr {
+            0x1_0000_073f => Some("sub_10000073f".to_string()),
+            0x1_0000_1620 => Some("parse_args".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            rewrite_names("sub_10000073F(); sub_100001620();", &names),
+            "sub_10000073f(); parse_args();"
+        );
+        // Data gets one name in redbg whatever width IDA gave it, and `dword_` is not
+        // read as the `word_` inside it.
+        assert_eq!(
+            rewrite_names("x = dword_10000558C;", &|_| None),
+            "x = data_10000558c;"
+        );
+        assert_eq!(
+            rewrite_names("x = qword_100005638;", &|_| None),
+            "x = data_100005638;"
+        );
+        assert_eq!(
+            rewrite_names("x = byte_100005650;", &|_| None),
+            "x = data_100005650;"
+        );
+        assert_eq!(
+            rewrite_names("x = off_100005660;", &|_| None),
+            "x = ptr_100005660;"
+        );
+        assert_eq!(
+            rewrite_names("goto loc_1000009B0;", &|_| None),
+            "goto loc_1000009b0;"
+        );
+    }
+
+    #[test]
     fn identifiers_that_merely_start_the_same_way_are_left_alone() {
         // Not every FUN_ is a generated name; one with no address after it is somebody's
         // variable and deleting part of it would corrupt the code.
@@ -555,6 +696,63 @@ mod tests {
             Ok(_) => unreachable!("an unknown provider must not resolve to something else"),
         }
         assert!(provider_by_name("ghidra").is_ok());
+        assert!(provider_by_name("ida").is_ok());
+    }
+
+    #[test]
+    fn the_survey_covers_every_decompiler_offered() {
+        let survey = decompiler_survey();
+        assert_eq!(survey.len(), DECOMPILERS.len());
+        for row in &survey {
+            // Supported means redbg has a provider, which is a different question from
+            // whether the tool is installed; the wizard shows both because a user with
+            // Binary Ninja needs to know which of the two is missing.
+            assert_eq!(row.supported, provider_by_name(row.name).is_ok());
+            assert!(row.supported || !row.is_usable());
+        }
+        let names: Vec<&str> = survey.iter().map(|r| r.name).collect();
+        assert_eq!(names, DECOMPILERS, "the order is what the wizard presents");
+    }
+
+    #[test]
+    fn a_recorded_install_is_used_in_place_of_discovery() {
+        let external = redbg_session::External {
+            ida_dir: Some(PathBuf::from("/nowhere/ida.app")),
+            ..redbg_session::External::default()
+        };
+        // The recorded path is wrong, and that is reported as such rather than papered over
+        // by the IDA discovery would otherwise find.
+        let provider = provider_for("ida", &external).unwrap_or_else(|_| unreachable!());
+        let why = provider.unavailable().unwrap_or_default();
+        assert!(
+            why.contains("/nowhere/ida.app"),
+            "must name the path: {why}"
+        );
+    }
+
+    #[test]
+    fn a_named_provider_is_never_substituted() {
+        // Law 9. Naming one is the whole point: a missing IDA must not become Ghidra.
+        assert_eq!(resolve_decompiler("ghidra").unwrap_or("?"), "ghidra");
+        assert_eq!(resolve_decompiler("ida").unwrap_or("?"), "ida");
+        // Not implemented is an error too, not a step down a ladder.
+        assert!(resolve_decompiler("binaryninja").is_err());
+        assert!(resolve_decompiler("radare2").is_err());
+        assert!(resolve_decompiler("nonesuch").is_err());
+    }
+
+    #[test]
+    fn an_unconfigured_decompiler_says_so_rather_than_guessing() {
+        let Err(err) = resolve_decompiler("") else {
+            unreachable!("an unset decompiler is not a provider")
+        };
+        assert_eq!(err.code(), redbg_model::ErrorCode::ExternalUnavailable);
+        assert!(
+            err.hint().unwrap_or_default().contains("redbg setup"),
+            "the fix is the wizard, and the message has to say so"
+        );
+        // `none` is the same answer arrived at deliberately.
+        assert!(resolve_decompiler("none").is_err());
     }
 
     #[test]

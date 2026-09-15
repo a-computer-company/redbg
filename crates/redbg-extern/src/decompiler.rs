@@ -102,6 +102,19 @@ impl Ghidra {
         }
     }
 
+    /// Use this installation rather than looking for one.
+    ///
+    /// A configured path that turns out to be wrong is reported as such and never quietly
+    /// swapped for one discovery happened to find: that is the setting not doing what it
+    /// says, which is the thing Law 9 is about.
+    #[must_use]
+    pub fn at(install: impl Into<PathBuf>) -> Self {
+        Self {
+            install: Some(install.into()),
+            timeout: std::time::Duration::from_secs(600),
+        }
+    }
+
     #[must_use]
     pub const fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.timeout = timeout;
@@ -115,14 +128,18 @@ impl Decompiler for Ghidra {
     }
 
     fn unavailable(&self) -> Option<String> {
-        if self.install.is_some() {
-            return None;
+        match &self.install {
+            Some(dir) if crate::discover::analyze_headless(dir).is_file() => None,
+            Some(dir) => Some(format!(
+                "{} has no support/analyzeHeadless, so it is not a Ghidra installation",
+                dir.display()
+            )),
+            None => Some(
+                "Ghidra was not found. Install it from ghidra-sre.org, or set \
+                 REDBG_GHIDRA_DIR to its directory."
+                    .to_string(),
+            ),
         }
-        Some(
-            "Ghidra was not found. Install it from ghidra-sre.org, or set REDBG_GHIDRA_DIR \
-             to its directory."
-                .to_string(),
-        )
     }
 
     fn decompile_all(&self, binary: &Path, work_dir: &Path) -> Result<Decompiled> {
@@ -192,6 +209,176 @@ impl Decompiler for Ghidra {
             .map_err(|e| RedbgError::from(e).with_path(&output_path))?;
         Ok(parse_jsonl(&text))
     }
+}
+
+/// IDA, driven through the headless `idat` and `IDAPython`.
+#[derive(Clone, Debug)]
+pub struct Ida {
+    install: Option<PathBuf>,
+    timeout: std::time::Duration,
+}
+
+/// The export script, run by `IDAPython`.
+const IDA_EXPORT_SCRIPT: &str = include_str!("../scripts/RedbgExport.py");
+
+impl Ida {
+    pub fn discover() -> Self {
+        Self {
+            install: crate::discover::find_ida().map(|(p, _)| p),
+            timeout: std::time::Duration::from_secs(600),
+        }
+    }
+
+    /// Use this installation rather than looking for one.
+    #[must_use]
+    pub fn at(install: impl Into<PathBuf>) -> Self {
+        Self {
+            install: Some(install.into()),
+            timeout: std::time::Duration::from_secs(600),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+impl Decompiler for Ida {
+    fn id(&self) -> &'static str {
+        "ida"
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        match &self.install {
+            Some(dir) if crate::discover::idat(dir).is_some() => None,
+            Some(dir) => Some(format!(
+                "{} has no headless `idat`; IDA Pro is the only edition that ships one",
+                dir.display()
+            )),
+            None => Some(
+                "IDA was not found. Headless `idat` and IDAPython ship with IDA Pro only; \
+                 set REDBG_IDA_DIR to the installation if it is somewhere unusual."
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn decompile_all(&self, binary: &Path, work_dir: &Path) -> Result<Decompiled> {
+        let Some(install) = &self.install else {
+            return Err(RedbgError::new(
+                ErrorCode::ExternalUnavailable,
+                self.unavailable().unwrap_or_default(),
+            )
+            .with_hint("choose another provider with external.decompiler"));
+        };
+        let Some(idat) = crate::discover::idat(install) else {
+            return Err(RedbgError::new(
+                ErrorCode::ExternalUnavailable,
+                "the IDA installation has no headless `idat`".to_string(),
+            )
+            .with_path(install)
+            .with_hint("headless IDA ships with Pro only, not with Free or Home"));
+        };
+
+        std::fs::create_dir_all(work_dir).map_err(|e| RedbgError::from(e).with_path(work_dir))?;
+        let script_path = work_dir.join("RedbgExport.py");
+        std::fs::write(&script_path, IDA_EXPORT_SCRIPT)
+            .map_err(|e| RedbgError::from(e).with_path(&script_path))?;
+
+        let output_path = work_dir.join("decomp.jsonl");
+        let _ = std::fs::remove_file(&output_path);
+
+        let log_path = work_dir.join("ida.log");
+        let status = std::process::Command::new(&idat)
+            // IDA's text-mode interface refuses to start with redirected stdio unless it is
+            // told that nobody is watching, and it reads the terminal directly if given
+            // one — which from the TUI means eating the user's keystrokes.
+            .env("TVHEADLESS", "1")
+            .current_dir(work_dir)
+            // `-c` takes a new database rather than asking about the one left by a previous
+            // run, and `-A` answers every other dialog with its default.
+            .arg("-c")
+            .arg("-A")
+            // IDA splits the value of `-S` on spaces itself, so the script and its argument
+            // have to be bare names resolved against the working directory. Both are names
+            // redbg chose, which is what makes that safe.
+            .arg("-SRedbgExport.py decomp.jsonl")
+            .arg("-Lida.log")
+            .arg("-odb.i64")
+            .arg(binary)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| {
+                RedbgError::new(
+                    ErrorCode::ExternalFailed,
+                    format!("could not run idat: {e}"),
+                )
+                .with_path(&idat)
+            })?;
+
+        // The database is IDA's working file, and `-c` rebuilds it from scratch on the next
+        // run, so keeping tens of megabytes of it per session buys nothing. The Ghidra
+        // provider passes `-deleteProject` for the same reason. The log stays: it is the
+        // only account of a run that went wrong.
+        for ext in ["i64", "idb", "id0", "id1", "id2", "nam", "til"] {
+            let _ = std::fs::remove_file(work_dir.join(format!("db.{ext}")));
+        }
+
+        let Ok(text) = std::fs::read_to_string(&output_path) else {
+            // IDA says almost nothing on stderr and everything in its log. A script that
+            // raised leaves a Python traceback whose last `Error:` line is the one worth
+            // repeating; anything else is better summarised by its last line than by all
+            // of it.
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            let lines: Vec<&str> = log
+                .lines()
+                .chain(stderr.lines())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let detail = lines
+                .iter()
+                .rev()
+                .find(|l| l.contains("Error") || l.contains("error"))
+                .or_else(|| lines.last())
+                .copied()
+                .unwrap_or_default();
+            return Err(RedbgError::new(
+                ErrorCode::ExternalFailed,
+                format!("IDA produced no output. {detail}"),
+            )
+            .with_path(&log_path)
+            .with_hint("IDA's own log has the whole run"));
+        };
+
+        if let Some(message) = jsonl_error(&text) {
+            return Err(RedbgError::new(ErrorCode::ExternalFailed, message)
+                .with_hint("Hex-Rays is licensed separately from IDA, and per architecture"));
+        }
+        Ok(parse_jsonl(&text))
+    }
+}
+
+/// The script's report that it could not run at all, as opposed to an empty result.
+///
+/// Hex-Rays is a separate product from IDA and is licensed per architecture, so an IDA that
+/// decompiles x86-64 may have nothing whatever to say about an ARM64 binary. The record
+/// carries no `va`, so [`parse_jsonl`] ignores it and only this looks for it.
+fn jsonl_error(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(message) = value.get("error").and_then(serde_json::Value::as_str) {
+            return Some(message.to_string());
+        }
+    }
+    None
 }
 
 /// Parse the script's JSON-lines output.
@@ -337,6 +524,74 @@ mod tests {
                 .unwrap_or_default()
                 .contains("external.decompiler")
         );
+    }
+
+    #[test]
+    fn ida_reports_unavailability_with_an_actionable_message() {
+        let ida = Ida {
+            install: None,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let message = ida.unavailable().unwrap_or_default();
+        assert!(
+            message.contains("REDBG_IDA_DIR"),
+            "must say how to fix it: {message}"
+        );
+        assert!(
+            message.contains("Pro"),
+            "the usual reason is IDA Free, which has neither idat nor IDAPython: {message}"
+        );
+
+        let err = ida
+            .decompile_all(Path::new("/bin/ls"), Path::new("/tmp"))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ExternalUnavailable);
+        // Law 9: it names the setting rather than falling back to another tool.
+        assert!(
+            err.hint()
+                .unwrap_or_default()
+                .contains("external.decompiler")
+        );
+    }
+
+    #[test]
+    fn both_providers_parse_one_format() {
+        // The IDAPython script writes the same records as the Ghidra one, which is what
+        // lets a single parser serve both.
+        let text = concat!(
+            r#"{"va":"10000090b","size":50,"name":"sub_10000090B","c":"int f(void)\n{\n  return 1;\n}","#,
+            r#""lines":[{"n":3,"a":["10000090f"]}]}"#,
+        );
+        let out = parse_jsonl(text);
+        let f = out.get(&0x1_0000_090b).unwrap_or_else(|| unreachable!());
+        assert_eq!(f.size, 50);
+        assert_eq!(f.line_for(0x1_0000_0910), Some(3));
+    }
+
+    #[test]
+    fn a_refusal_to_run_is_told_apart_from_an_empty_result() {
+        // Hex-Rays is licensed per architecture, so "nothing decompiled" and "this IDA
+        // cannot decompile this architecture" are different answers and must read
+        // differently.
+        let refusal = r#"{"error":"the Hex-Rays decompiler is not available for ARM"}"#;
+        assert_eq!(
+            jsonl_error(refusal).unwrap_or_default(),
+            "the Hex-Rays decompiler is not available for ARM"
+        );
+        assert!(parse_jsonl(refusal).is_empty());
+        assert!(
+            jsonl_error(r#"{"va":"1000","name":"f","c":"int f(void);"}"#).is_none(),
+            "a run that produced functions is not a refusal"
+        );
+        assert!(jsonl_error("").is_none());
+    }
+
+    #[test]
+    fn an_installed_ida_reports_available() {
+        let ida = Ida::discover();
+        if ida.install.is_some() {
+            assert!(ida.unavailable().is_none());
+        }
     }
 
     #[test]

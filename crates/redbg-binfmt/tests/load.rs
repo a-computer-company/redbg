@@ -313,3 +313,110 @@ fn truncated_segments_are_clamped_and_reported() {
         }
     }
 }
+
+/// PE imports must land on the import address table, not on the strings that name it.
+///
+/// goblin's `Import::rva` is the hint/name table entry — the string the loader reads — while
+/// `offset` is the IAT slot. Using the wrong one puts every import symbol a few bytes apart
+/// in `.idata`'s string area, where no code ever points, so an indirect call through the IAT
+/// resolves to nothing and the listing shows a bare address.
+#[test]
+fn pe_imports_sit_on_their_import_address_table_slots() {
+    let Some(img) = load("pe-x86_64.exe") else {
+        return;
+    };
+    let imports: Vec<&redbg_model::Symbol> = img.symbols.iter().filter(|s| s.is_import).collect();
+    assert!(imports.len() > 10, "the fixture links against a CRT");
+
+    // Slots are pointer-sized and consecutive within a DLL's table, so the gaps between
+    // neighbouring imports are multiples of eight. Hint/name entries are string-length
+    // apart, which is almost never.
+    let mut addrs: Vec<u64> = imports.iter().map(|s| s.va.raw()).collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    assert_eq!(addrs.len(), imports.len(), "two imports share a slot");
+    let aligned = addrs.iter().filter(|a| *a % 8 == 0).count();
+    assert_eq!(
+        aligned,
+        addrs.len(),
+        "an import is not on a pointer boundary"
+    );
+
+    // And the slot has to be inside a section that is actually mapped and writable by the
+    // loader, rather than in the middle of the header or the strings.
+    for sym in &imports {
+        assert!(
+            img.is_mapped(sym.va),
+            "{} at {} is not mapped",
+            sym.name,
+            sym.va
+        );
+    }
+}
+
+/// `.pdata` is the PE equivalent of `LC_FUNCTION_STARTS`, and a stripped PE is unnavigable
+/// without it.
+#[test]
+fn pe_function_starts_come_from_the_exception_directory() {
+    let Some(img) = load("pe-x86_64.exe") else {
+        return;
+    };
+    assert!(
+        img.function_starts.len() > 20,
+        "expected .pdata entries, got {}",
+        img.function_starts.len()
+    );
+    assert!(
+        img.function_starts.is_sorted_by(|a, b| a.raw() < b.raw()),
+        "starts must be sorted and free of the duplicates chained unwind info produces"
+    );
+    let code = img.executable_ranges();
+    for va in &img.function_starts {
+        assert!(
+            code.iter().any(|r| r.contains(*va)),
+            "{va} is not in executable memory"
+        );
+    }
+}
+
+#[test]
+fn header_offsets_are_resolved_to_addresses() {
+    // Half the fields in a file header are file offsets. They are only worth showing if
+    // they can be followed, and they can only be followed once the address map exists.
+    let Some(img) = load("pe-x86_64.exe") else {
+        return;
+    };
+    let dos = img
+        .headers
+        .iter()
+        .find(|g| g.name == "dos header")
+        .expect("a PE has a DOS header");
+    assert_eq!(
+        dos.va,
+        Some(img.image_base),
+        "the DOS header is mapped at the image base"
+    );
+
+    let lfanew = dos
+        .fields
+        .iter()
+        .find(|f| f.name == "e_lfanew")
+        .expect("e_lfanew");
+    assert_eq!(
+        lfanew.va,
+        lfanew.file_off.and_then(|off| img.file_to_va(off)),
+        "and the PE header it points at is mapped too"
+    );
+    assert!(lfanew.va.is_some());
+
+    // A signature found in the middle of the file is a place in the listing, not a number.
+    let scan = img
+        .headers
+        .iter()
+        .find(|g| g.name == "file signatures")
+        .expect("the scan always runs");
+    assert!(
+        scan.fields.iter().any(|f| f.va.is_some()),
+        "no signature hit resolved to an address"
+    );
+}

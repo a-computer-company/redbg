@@ -1571,6 +1571,8 @@ dependencies = [
  "redbg-model",
  "redbg-session",
  "regex",
+ "serde",
+ "serde_json",
  "thiserror 2.0.20",
  "tracing",
 ]
@@ -1632,6 +1634,7 @@ dependencies = [
  "redbg-engine",
  "redbg-index",
  "redbg-model",
+ "serde_json",
  "tracing",
 ]
 

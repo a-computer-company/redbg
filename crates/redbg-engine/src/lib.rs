@@ -5,19 +5,35 @@
 
 pub mod carvejob;
 pub mod decomp;
+pub mod diff;
 pub mod document;
+pub mod execute;
+pub mod manifest;
+pub mod registry;
 pub mod search;
+pub mod snapshot;
+pub mod typeflow;
 pub mod workspace;
 
 pub use carvejob::{CarveState, Carving};
-pub use decomp::{DecompState, Decompilations, provider_by_name, rewrite_names};
+pub use decomp::{
+    DECOMPILERS, DecompState, Decompilations, DecompilerStatus, decompiler_survey,
+    provider_by_name, provider_for, resolve_decompiler, rewrite_names,
+};
+pub use diff::{BinaryFingerprint, DiffReport, diff, fingerprint};
 pub use document::{Direction, Document, Reference};
-pub use redbg_analysis::{EntropyMap, Function};
+pub use execute::{Args, execute};
+pub use manifest::Manifest;
+pub use redbg_analysis::runtime::{RuntimeReport, RustReport, SwiftInfo};
+pub use redbg_analysis::{EntropyMap, Function, Monitor, Tier, TierState};
 pub use redbg_binfmt::{LoadOptions, LoadedImage, RawOptions};
 pub use redbg_extern::{Assembler, Decompilation, Finding, parse_hex};
 pub use redbg_index::{Xref, XrefCounts};
-pub use redbg_session::{Config, SessionId, SessionPaths, Store, isolate_for_tests};
+pub use redbg_model::types::{self, FieldInstance, Prototype, Type, TypeDef, TypeStore};
+pub use redbg_session::{Config, External, SessionId, SessionPaths, Store, isolate_for_tests};
+pub use registry::{ArgKind, ArgSpec, Category, CommandSpec};
 pub use search::{Hit, Matcher, Query, Scope, SearchResults};
+pub use typeflow::FieldAccess;
 pub use workspace::{Origin, Workspace};
 
 /// One external tool and whether redbg found it.
@@ -59,6 +75,7 @@ pub fn survey_tools() -> Vec<ToolStatus> {
 pub fn provider_version(name: &str) -> String {
     match name {
         "ghidra" => redbg_extern::find_ghidra().map_or_else(|| "unknown".into(), |(_, v)| v),
+        "ida" => redbg_extern::find_ida().map_or_else(|| "unknown".into(), |(_, v)| v),
         other => redbg_extern::survey()
             .into_iter()
             .find(|s| s.tool.name() == other)

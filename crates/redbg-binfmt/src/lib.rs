@@ -5,7 +5,9 @@
 
 pub mod addrmap;
 pub mod demangle;
+pub mod fixups;
 pub mod formats;
+pub mod headers;
 pub mod loader;
 pub mod mmap;
 

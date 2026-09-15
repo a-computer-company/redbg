@@ -6,8 +6,8 @@
 
 use goblin::mach::{Mach, MachO, constants::cputype};
 use redbg_model::{
-    Arch, BinFormat, Endian, ErrorCode, FileOffset, Perms, Provenance, RedbgError, Result, Section,
-    SectionKind, Segment, Slice, Symbol, SymbolKind, Va,
+    Arch, BinFormat, Endian, ErrorCode, FileOffset, HeaderGroup, Perms, Provenance, RedbgError,
+    Result, Section, SectionKind, Segment, Slice, Symbol, SymbolKind, Va,
 };
 
 use crate::addrmap::MapEntry;
@@ -116,11 +116,13 @@ struct ParsedMachO {
     sections: Vec<Section>,
     segments: Vec<Segment>,
     symbols: Vec<Symbol>,
+    headers: Vec<HeaderGroup>,
     function_starts: Vec<Va>,
     slices: Vec<Slice>,
     slice_offset: FileOffset,
     entries: Vec<MapEntry>,
     warnings: Vec<String>,
+    fixups: crate::fixups::ChainedFixups,
 }
 
 impl ParsedMachO {
@@ -135,11 +137,13 @@ impl ParsedMachO {
             sections: self.sections,
             segments: self.segments,
             symbols: self.symbols,
+            headers: self.headers,
             function_starts: self.function_starts,
             slices: self.slices,
             slice_offset: self.slice_offset,
             entries: self.entries,
             warnings: self.warnings,
+            fixups: self.fixups,
         }
     }
 }
@@ -191,7 +195,14 @@ fn parse_macho(
             bind_import_slots(file, macho, slice_offset, &mut symbols);
             symbols
         },
+        headers: headers(file, macho, &slices),
         function_starts: function_starts(file, macho, slice_offset),
+        fixups: crate::fixups::ChainedFixups::parse(
+            file,
+            macho,
+            slice_offset.raw(),
+            image_base.raw(),
+        ),
         slices,
         slice_offset,
         entries,
@@ -716,4 +727,150 @@ fn arch_from_cputype(cputype: u32, _subtype: u32) -> Arch {
         cputype::CPU_TYPE_POWERPC64 => Arch::PowerPc64,
         _ => Arch::Unknown,
     }
+}
+
+/// Every header this file carries, decoded, plus what a signature scan found in it.
+fn headers(file: &MappedFile, macho: &MachO, slices: &[Slice]) -> Vec<HeaderGroup> {
+    let mut groups = Vec::new();
+    if !slices.is_empty() {
+        groups.push(fat_group(slices));
+    }
+    groups.push(mach_header_group(macho));
+    groups.push(load_command_group(macho));
+    groups.push(code_signature_group(macho));
+    groups.push(crate::headers::magic_scan(file.bytes()));
+    groups
+}
+
+fn fat_group(slices: &[Slice]) -> HeaderGroup {
+    let mut g = HeaderGroup::new("universal header", format!("{} slices", slices.len()))
+        .at(FileOffset::ZERO);
+    for slice in slices {
+        g.push(
+            slice.arch.as_str(),
+            format!("{} + {:#x} bytes", slice.offset, slice.size),
+        );
+    }
+    g
+}
+
+fn mach_header_group(macho: &MachO) -> HeaderGroup {
+    use goblin::mach::header;
+    let h = &macho.header;
+    let mut g = HeaderGroup::new(
+        "mach header",
+        format!(
+            "{}, {}, {} load commands",
+            header::filetype_to_str(h.filetype),
+            arch_from_cputype(h.cputype(), h.cpusubtype()),
+            h.ncmds
+        ),
+    );
+    g.push("magic", format!("{:#010x}", h.magic));
+    g.push(
+        "cputype",
+        format!(
+            "{:#x}  {}",
+            h.cputype(),
+            arch_from_cputype(h.cputype(), h.cpusubtype())
+        ),
+    );
+    g.push("cpusubtype", format!("{:#x}", h.cpusubtype()));
+    g.push(
+        "filetype",
+        format!("{:#x}  {}", h.filetype, header::filetype_to_str(h.filetype)),
+    );
+    g.push("ncmds", h.ncmds.to_string());
+    g.push("sizeofcmds", format!("{:#x}", h.sizeofcmds));
+    g.push("flags", crate::headers::flags(u64::from(h.flags), MH_FLAGS));
+    g
+}
+
+const MH_FLAGS: &[(u64, &str)] = &[
+    (0x0000_0001, "NOUNDEFS"),
+    (0x0000_0004, "DYLDLINK"),
+    (0x0000_0008, "BINDATLOAD"),
+    (0x0000_0080, "TWOLEVEL"),
+    (0x0010_0000, "NO_HEAP_EXECUTION"),
+    (0x0020_0000, "PIE"),
+    (0x0080_0000, "HAS_TLV_DESCRIPTORS"),
+    (0x0000_2000, "ALLOW_STACK_EXECUTION"),
+    (0x0000_8000, "ROOT_SAFE"),
+    (0x0001_0000, "SETUID_SAFE"),
+    (0x0000_0200, "SPLIT_SEGS"),
+];
+
+/// Every load command in order, including the ones that map nothing and so never reach the
+/// Segments list: the linked dylibs, the version minimums, the linkedit tables.
+fn load_command_group(macho: &MachO) -> HeaderGroup {
+    use goblin::mach::load_command::cmd_to_str;
+    let mut g = HeaderGroup::new(
+        "load commands",
+        format!(
+            "{} commands, {:#x} bytes",
+            macho.header.ncmds, macho.header.sizeofcmds
+        ),
+    );
+    for lc in macho.load_commands.iter().take(MAX_LOAD_COMMANDS) {
+        g.push_at(
+            cmd_to_str(lc.command.cmd()),
+            format!("{:#x}  {} bytes", lc.offset, lc.command.cmdsize()),
+            FileOffset(u64::try_from(lc.offset).unwrap_or(u64::MAX)),
+        );
+    }
+    g
+}
+
+/// A cap: `ncmds` is a header field like any other.
+const MAX_LOAD_COMMANDS: usize = 4_096;
+
+/// The code signature, the build uuid, and whether the text is encrypted — the three
+/// things that say whether this binary is the one Apple shipped.
+fn code_signature_group(macho: &MachO) -> HeaderGroup {
+    use goblin::mach::load_command::CommandVariant;
+    let mut g = HeaderGroup::new("code signature", "unsigned".to_string());
+    for lc in macho.load_commands.iter().take(MAX_LOAD_COMMANDS) {
+        match &lc.command {
+            CommandVariant::CodeSignature(c) => {
+                g.summary = format!("{} bytes at {:#x}", c.datasize, c.dataoff);
+                g.push_at(
+                    "LC_CODE_SIGNATURE",
+                    format!("file {:#x}, {:#x} bytes", c.dataoff, c.datasize),
+                    FileOffset(u64::from(c.dataoff)),
+                );
+            }
+            CommandVariant::Uuid(c) => g.push("LC_UUID", uuid_text(&c.uuid)),
+            CommandVariant::EncryptionInfo32(c) => g.push(
+                "LC_ENCRYPTION_INFO",
+                format!(
+                    "cryptid {}, file {:#x}, {:#x} bytes",
+                    c.cryptid, c.cryptoff, c.cryptsize
+                ),
+            ),
+            CommandVariant::EncryptionInfo64(c) => g.push(
+                "LC_ENCRYPTION_INFO_64",
+                format!(
+                    "cryptid {}, file {:#x}, {:#x} bytes",
+                    c.cryptid, c.cryptoff, c.cryptsize
+                ),
+            ),
+            _ => {}
+        }
+    }
+    if g.is_empty() {
+        g.push("code signature", "no LC_CODE_SIGNATURE");
+    }
+    g
+}
+
+fn uuid_text(uuid: &[u8; 16]) -> String {
+    let hex = crate::headers::hex(uuid);
+    let mut out = String::with_capacity(36);
+    for (i, c) in hex.chars().enumerate() {
+        if matches!(i, 8 | 12 | 16 | 20) {
+            out.push('-');
+        }
+        out.push(c);
+    }
+    out
 }

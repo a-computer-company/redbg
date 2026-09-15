@@ -133,6 +133,15 @@ impl Csr {
     fn len(&self) -> usize {
         self.targets.len()
     }
+
+    fn view(&self) -> CsrView<'_> {
+        CsrView {
+            keys: &self.keys,
+            offsets: &self.offsets,
+            targets: &self.targets,
+            kinds: &self.kinds,
+        }
+    }
 }
 
 /// Both directions of the reference graph.
@@ -211,6 +220,71 @@ impl XrefIndex {
     /// has to be cheap.
     pub fn has_refs_to(&self, va: Va) -> bool {
         self.reverse.slot(va).is_some_and(|(s, e)| e > s)
+    }
+
+    /// The forward direction's arrays, for the on-disk snapshot (PLAN.md §7.3.3).
+    pub fn forward_raw(&self) -> CsrView<'_> {
+        self.forward.view()
+    }
+
+    /// The reverse direction's arrays.
+    ///
+    /// Stored alongside the forward one rather than derived from it: rebuilding a direction
+    /// means sorting every edge again, which is the expensive half of building the index.
+    pub fn reverse_raw(&self) -> CsrView<'_> {
+        self.reverse.view()
+    }
+
+    /// Rebuild from stored arrays, or `None` when they are not a shape [`Csr::build`] could
+    /// have produced. A snapshot that fails this is discarded rather than trusted, because
+    /// every query here assumes sorted keys and monotonic offsets.
+    pub fn from_raw(forward: CsrParts, reverse: CsrParts) -> Option<Self> {
+        Some(Self {
+            forward: forward.into_csr()?,
+            reverse: reverse.into_csr()?,
+        })
+    }
+}
+
+/// One direction's arrays, borrowed. What the snapshot writer sees.
+#[derive(Clone, Copy, Debug)]
+pub struct CsrView<'a> {
+    pub keys: &'a [Va],
+    pub offsets: &'a [u32],
+    pub targets: &'a [Va],
+    pub kinds: &'a [RefKind],
+}
+
+/// One direction's arrays, owned. What the snapshot reader hands back.
+#[derive(Clone, Debug, Default)]
+pub struct CsrParts {
+    pub keys: Vec<Va>,
+    pub offsets: Vec<u32>,
+    pub targets: Vec<Va>,
+    pub kinds: Vec<RefKind>,
+}
+
+impl CsrParts {
+    fn into_csr(self) -> Option<Csr> {
+        if self.offsets.len() != self.keys.len().checked_add(1)?
+            || self.kinds.len() != self.targets.len()
+            || self.offsets.first() != Some(&0)
+        {
+            return None;
+        }
+        let end = u32::try_from(self.targets.len()).ok()?;
+        if self.offsets.last() != Some(&end) {
+            return None;
+        }
+        if !self.offsets.is_sorted() || !self.keys.is_sorted_by(|a, b| a.raw() < b.raw()) {
+            return None;
+        }
+        Some(Csr {
+            keys: self.keys,
+            offsets: self.offsets,
+            targets: self.targets,
+            kinds: self.kinds,
+        })
     }
 }
 

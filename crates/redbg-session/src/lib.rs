@@ -8,7 +8,7 @@ pub mod db;
 pub mod paths;
 pub mod stamp;
 
-pub use config::Config;
+pub use config::{Config, External};
 pub use db::{CachedCode, CachedFinding, SessionDb, now};
 pub use paths::{SessionId, SessionPaths, Store};
 

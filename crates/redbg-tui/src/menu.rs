@@ -20,6 +20,7 @@ pub enum Action {
     OpenRecent(usize),
     Carve,
     SaveSession,
+    Close,
     Settings,
     Quit,
     ToggleBytes,
@@ -172,6 +173,7 @@ impl MenuBar {
                     }));
                 }
                 items.push(Item::plain("Save session", "Ctrl-S", Action::SaveSession));
+                items.push(Item::plain("Close", "Ctrl-W", Action::Close));
                 items.push(Item::plain("Settings…", "F12", Action::Settings));
                 items.push(Item::plain("Exit", "q", Action::Quit));
                 items

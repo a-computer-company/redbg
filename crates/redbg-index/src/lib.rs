@@ -7,4 +7,4 @@ pub mod code;
 pub mod xref;
 
 pub use code::{CodeIndex, CodeIndexBuilder};
-pub use xref::{Edge, Xref, XrefCounts, XrefIndex};
+pub use xref::{CsrParts, CsrView, Edge, Xref, XrefCounts, XrefIndex};

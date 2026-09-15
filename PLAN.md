@@ -134,8 +134,9 @@ decisions about content**. They contain layout, input mapping, and rendering. If
 yourself writing `if instruction.mnemonic.starts_with("j")` inside a widget, stop: that
 classification belongs in the engine and must be exposed as data.
 
-Litmus test: *could a third frontend (a web UI, an MCP server, a Python binding) be written
-against the engine without reimplementing anything?* If no, the law is being violated.
+Litmus test: *could a third frontend (a web UI, a long-lived stdio server, a Python binding)
+be written against the engine without reimplementing anything?* If no, the law is being
+violated.
 
 ### Law 2 — Every user-visible capability is a registered Command.
 
@@ -228,7 +229,9 @@ produced what they are looking at.
 The rules:
 
 - A provider is **selected**, never inferred by availability. `external.decompiler = "ghidra"`
-  means Ghidra or an error — never radare2 because Ghidra was slow to start.
+  means Ghidra or an error — never radare2 because Ghidra was slow to start. Unset is not a
+  licence to guess either: until `redbg setup` has run there is no decompiler, and the
+  pseudocode pane says so and names the wizard.
 - Unavailability is reported as `ExternalUnavailable` with the exact configuration key and
   install hint, exit code 4. That is a complete, actionable answer.
 - Different providers are all legitimate choices, selectable per call (`--provider`) and per
@@ -1031,7 +1034,7 @@ index design exists to avoid. There is one place ripgrep's libraries genuinely f
 
 | What | Size | Engine | Why |
 |---|---|---|---|
-| **Symbol / function names** | 10³–10⁶ | `nucleo` fuzzy matcher, plus `regex` on request | Typing `chklic` should find `check_license`. Fuzzy matching is what a name search *is*; substring matching is a worse version of it. `nucleo` is SIMD-accelerated and built for interactive pickers. |
+| **Symbol / function names** | 10³–10⁶ | fuzzy matcher ([ADR 0002](docs/adr/0002-fuzzy-matching-in-house.md)), plus `regex` on request | Typing `chklic` should find `check_license`. Fuzzy matching is what a name search *is*; substring matching is a worse version of it. `nucleo` is SIMD-accelerated and built for interactive pickers. |
 | **Strings** | ≤10⁶ items in one arena | `memchr::memmem` for literals, `regex` for patterns, `rayon` across chunks | The arena is one contiguous allocation (§7.3.2), so this is a linear scan at several GB/s. At 20 MB of string data a full scan is single-digit milliseconds — an index would add staleness for no gain. |
 | **Raw bytes / opcode patterns** | whole file, up to GBs | `memchr::memmem::Finder` for literals; `regex::bytes` for wildcards (`de ad ?? ef` → `\xde\xad.\xef`); `aho-corasick` for multi-pattern signature sets | All three run straight over the `mmap` with no copy. Chunk in parallel with an overlap of `pattern_len - 1` so matches straddling a chunk boundary are not lost — the classic bug in parallel byte search. |
 | **Disassembly** | 10⁷ instructions | **Query the index, not text**, with lazy rendering as the fallback | See below. |
@@ -1336,6 +1339,8 @@ item.
       warm open is `mmap` + manifest validation with **no deserialisation pass**. Manifest
       carries format version, binary blake3, size, analyser version, tier flags, epoch.
       Truncated/corrupt/mismatched ⇒ discard silently and re-analyse (Law 7).
+      Built flat and validated, but the arrays are copied rather than borrowed —
+      [ADR 0001](docs/adr/0001-snapshot-copies-rather-than-borrows.md).
 - [ ] Bench: `prev_insn` < 100 ns; snapshot load of a 200 MB-binary index < 10 ms.
 
 **1.6 Tiered analysis, T0 + T1 (`redbg-analysis`)**
@@ -1606,7 +1611,7 @@ Requirement 9, delivered.
 - [ ] `redbg serve --stdio`: a long-lived session speaking NDJSON requests/responses over
       stdio, holding the analysed binary in memory. Analysing once and answering a hundred
       questions beats a hundred cold starts — this is the interface agents should prefer.
-      (Design it so an MCP adapter is a thin shim later; do not implement MCP in Stage 1.)
+      Today agents drive the ordinary subcommands; `--agents-read-this` orients them.
 - [ ] Shell completions (`clap_complete`) for zsh/bash/fish, and a `man` page via
       `clap_mangen`.
 - [ ] `docs/CLI.md` and `docs/AGENTS.md` generated/written: how an agent should drive `redbg`,
@@ -1744,7 +1749,11 @@ and the `zig` cross compiler used for fixtures) currently has to be found, insta
 on `PATH` by the user. `redbg doctor` already reports what is present and what each missing
 tool costs; this turns that report into something that fixes itself.
 
-- [ ] `redbg setup` — an interactive first-run wizard:
+- [~] `redbg setup` — an interactive first-run wizard. **The decompiler half is built**: it
+      surveys the four candidates, shows each with the install it found and whether redbg can
+      drive it at all, and writes the chosen name and path to the user's config. It opens by
+      itself on the first launch of the interface and never again. Still to do are steps 3
+      and 5 below — offering install commands, and re-probing afterwards.
       1. Survey what is installed (reuse `redbg_extern::survey`, already shared by
          `redbg doctor` and `xtask doctor` so the three cannot drift).
       2. For each missing tool, show **what it unlocks** in redbg's own terms — "pseudocode",
@@ -2077,6 +2086,136 @@ than expected, what the next agent should be careful about._
   architectures. Bookmarks and comments became **one** `Mark` type with a `kind` (§5, §7.4):
   one table, one persistence path, one panel listing both; comments additionally render
   inline on the instruction line.
+- **2026-09-13 — Twenty-six themes, a real canvas background, and `ui.theme` wired up.** The setting was written to
+  config and read by nothing: `App` hardcoded `Theme::dark()`, so `REDBG_THEME` did nothing and
+  `NO_COLOR` — which sets `ui.theme = "mono"` — selected a theme that did not exist. Both work
+  now. Eight dark palettes were added (Monokai, Monokai Pro, Dracula, Nord, Gruvbox Dark, One
+  Dark, Tokyo Night, Catppuccin Mocha) plus the greyscale `mono` that `NO_COLOR` needs.
+  Each is mapped onto the *semantic* slots rather than transcribed, so the meaning of a colour
+  is the same in every theme — control flow is the primary accent, jumps orange, returns red,
+  syscalls purple, arithmetic green — and a reader who learns the palette once keeps it. The
+  §9.2 invariants are asserted for every theme rather than only the default: the bytes column
+  recedes behind the address column, the cursor's address stands out, a nop recedes behind
+  control flow, and a call never looks like a move. Selectable from Settings → Display, applied
+  live as the cursor moves over the choice.
+
+  The choice persists: closing the settings dialog writes `ui.theme` to the user's own config
+  and every later session opens with it. `Config::set_user_value` edits that one key in the
+  file's own table rather than saving the loaded configuration, because the loaded one has the
+  project `.redbg.toml` and every `REDBG_*` override folded into it — writing it back would
+  bake a project's choice into the global file, and would freeze today's defaults into every
+  key the user never set. The result is parsed before it is written, so a bad value leaves the
+  old settings rather than a file redbg cannot read.
+
+  `REDBG_THEME` was removed outright: a preference that the settings dialog saves must not be
+  silently outranked by the environment. `NO_COLOR` stays (§9.1) but is now a render-time
+  override in `Theme::resolve` rather than a rewrite of `ui.theme` — previously a single
+  `NO_COLOR=1` run could have been persisted as the user's permanent choice.
+
+  A second gap turned up while adding them: there was no canvas background slot at all. Only
+  the current line and the menu bar were painted, so every palette showed the terminal's own
+  ground underneath — which is most of what distinguishes one dark theme from another, and
+  meant none of them really looked like the theme they were named after. `Theme::bg` now
+  paints the frame and all six modals, so a dialog is opaque rather than a hole.
+
+  The set then grew along two axes the ground made possible: palettes with genuinely
+  different grounds (`darcula` `#2B2B2B`, `dimmed`, `palenight`, `zenburn` `#3F3F3F` — a true
+  mid grey, the lightest here) and vibrant high-contrast ones (`synthwave`, `neon`, `vivid`,
+  `matrix`). Eight of the tinted palettes also ship a `-black` variant produced by
+  `Theme::on_black`, which overrides only the three ground slots — derived rather than copied,
+  so a variant can never drift from its parent, and a test asserts every accent matches while
+  the ground differs.
+
+- **2026-09-13 — The four research follow-ups completed.**
+  - **dyld chained fixups decoded** (`redbg-binfmt::fixups`). A modern Mach-O stores packed
+    chain entries where pointers used to be, which is what defeats Objective-C, Swift and
+    vtable walking on anything built since macOS 12. Decoding is on demand — the caller has a
+    slot address and the word it read, and the parser supplies the segment's pointer format —
+    rather than walking every page chain to answer one question. Binds resolve to their import
+    name, so an external superclass is named rather than guessed. Verified on a freshly built
+    `LC_DYLD_CHAINED_FIXUPS` binary (`Widget : NSObject` with its methods) with the classic
+    `LC_DYLD_INFO_ONLY` path unchanged.
+  - **Swift reflection parsed** (`__swift5_fieldmd`). Real stored properties with types, via
+    the 32-bit self-relative pointers Swift metadata is built from — including *symbolic
+    references*, where the name is not a string at all but a control byte and an offset to a
+    context descriptor. On the sample app this recovers `AppDelegate { window: NSWindow?,
+    nameField/keyField/statusLabel: NSTextField? }`, matching the source.
+  - **Go `pclntab` function recovery.** Found by magic rather than section name, since it is
+    `__gopclntab`, `.gopclntab` or unnamed depending on the format. Implemented to the Go 1.18+
+    layout and unit-tested against a synthetic table built to spec — **not yet verified against
+    a real Go binary**, because no Go toolchain or Go binary exists on this machine.
+  - **Type propagation** (`redbg type sig`, `redbg type trace`, `redbg-engine::typeflow`). A
+    prototype bound to a function shows above its pseudocode; a struct bound to a register is
+    followed forward, naming every `[reg + offset]` it touches. The walk stops at a write to
+    the register, because past that point the pointer is not the object the type described —
+    a short honest trace beats a long wrong one, and following it across branches needs the
+    CFG dataflow redbg still lacks.
+  - **Decompiler-level diffing** (`redbg diff --decompile`) with an LCS line diff and unified
+    context, run only on the functions the structural pass flagged.
+  - **Two-hash matching.** Testing the diff on a real patch exposed a flaw: a mnemonic-only
+    fingerprint cannot see `x * 3` become `x * 5`, so a constant edit read as *identical*. The
+    fingerprint is now coarse (mnemonics, for **matching** across builds) plus fine (operands
+    with addresses normalised out, for **change detection**), which is the correct separation.
+  - **Similarity matching** through inlining and optimisation: a `MinHash` sketch of mnemonic
+    3-grams, an inverted index over gram hashes so the pass is not quadratic, and best-pair-
+    first assignment so a strong match is never stolen by a weaker one considered earlier.
+  - **Generic palette execution** (`redbg-engine::execute`, registry `ArgSpec`). Every command
+    declares its arguments; the palette walks them, prompts for each, and runs the command
+    through one executor returning structured data, which the TUI shows in a scrollable
+    viewer. A coverage test asserts every registered command is known to the executor, so the
+    registry and the executor cannot drift.
+
+- **2026-09-13 — Five research features landed (Stage 2 groundwork).** Each is a new,
+  additive module with its own tests, its own CLI command, and a JSON contract, wired without
+  disturbing the existing surfaces:
+  - **Analysis manifest** (`redbg manifest`, `redbg_engine::manifest`): a reproducible record
+    — binary content hash and scheme, redbg version, analysis parameters, the resolved
+    decompiler and its version, the tool survey. The provenance a research result needs to be
+    checkable by someone else.
+  - **Language-runtime metadata** (`redbg runtime`, `redbg_analysis::runtime`): detects
+    C/C++/Objective-C/Swift/Go/Rust from sections and symbols with evidence, walks the ObjC
+    class list to classes and methods, recovers Swift `Module.Type` names, and parses the Go
+    build-info blob. Defensive on pointers so a chained-fixups binary degrades to names rather
+    than garbage — full chained-fixup decoding is the noted follow-up.
+  - **Binary diffing** (`redbg diff`, `redbg_engine::diff`): matches functions across two
+    builds by an address-invariant mnemonic-sequence fingerprint, then by name, reporting
+    identical / renamed / changed / added / removed. Verified: self-diff is all-identical, a
+    one-byte edit isolates exactly the touched function.
+  - **Type modelling with propagation** (`redbg type`, `redbg_model::types`): a type
+    vocabulary (primitives, pointers, arrays, named structs, prototypes) with C-rule layout, a
+    compact parser, session-persisted definitions and applications, and an overlay that lays a
+    struct over an address and reads each field's live bytes — the shape propagating onto
+    memory.
+  - **The command registry** (`redbg_engine::registry`, `redbg commands`): one catalogue of
+    every command, with parity mechanically enforced — a test fails unless the clap tree and
+    the registry list the same commands, and only commands that block on a terminal may be
+    withheld from what `--agents-read-this` prints. The TUI reads the same catalogue through a
+    `:` command palette. New features register once and are reachable from the CLI, an agent
+    and the palette by construction.
+
+- **2026-09-13 — IDA landed as a decompiler provider (Phase 4).** `redbg decompile --provider
+  ida`, `external.decompiler = "ida"`, and the Settings picker all reach it. What the provider
+  knows about IDA was measured with `RedbgProbe.py` on IDA Professional 9.1 rather than read
+  out of the documentation, because none of it is what the documentation suggests: `-A -S` is
+  not headless without `TVHEADLESS=1`; IDA splits `-S` on spaces itself and takes script
+  arguments through `idc.ARGV`; `-c` is what answers the "database exists" prompt; and the
+  line↔address map comes from the `COLOR_ADDR` anchors resolved through `cfunc.treeitems`,
+  which mapped 34 of 42 lines on a sample function where `get_line_item` managed 18.
+- **2026-09-13 — Decided (Law 9): `redbg setup` chooses, redbg never does.** A fallback chain
+  — IDA, then Ghidra, then Binary Ninja — was asked for and rejected as exactly the silent
+  substitution Law 9 exists to prevent: two machines would decompile the same binary with
+  different tools and neither user would know. Instead the choice is made **once, visibly, by
+  the user**: the first launch of the interface opens a wizard that surveys what is installed,
+  shows each candidate with the installation it found, and records the answer — name *and*
+  resolved path — in `~/.config/redbg/config.toml`. The preselected row is the best tool
+  actually present, so accepting it is one keystroke, but nothing is written until the user
+  says so, and `none` is an answer. Nothing else ever starts the wizard: an agent driving the
+  CLI must never meet a prompt, so a non-interactive command with no decompiler configured
+  fails with `ExternalUnavailable` naming `redbg setup`.
+- **2026-09-13 — Config gained a project layer.** `.redbg.toml`, found by walking up from the
+  working directory, overlays the user's file; the two merge section by section rather than
+  replacing, so a project that wants a different decompiler says so in three lines and
+  inherits the rest. Precedence: defaults → user config → project config → `REDBG_*` → flags.
 - **2026-09-12 — Feature request recorded (Phase 8.1): `redbg setup`.** A guided install
   experience that surveys the optional tooling (Ghidra, radare2, Binary Ninja, IDA, binwalk,
   upx, zig), explains what each one unlocks in redbg's terms, offers the right install

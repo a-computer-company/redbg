@@ -242,14 +242,16 @@ pub fn parse_hex(text: &str) -> Option<Vec<u8>> {
         .filter(|c| !c.is_whitespace() && *c != ',')
         .collect();
     if cleaned.is_empty()
-        || cleaned.len() % 2 != 0
+        || !cleaned.len().is_multiple_of(2)
         || !cleaned.chars().all(|c| c.is_ascii_hexdigit())
     {
         return None;
     }
     let digits: Vec<char> = cleaned.chars().collect();
     digits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let hi = pair.first()?.to_digit(16)?;
             let lo = pair.get(1)?.to_digit(16)?;

@@ -15,6 +15,7 @@
 //! 3. **Prologue scan**: byte patterns that begin a frame. A heuristic, marked as one, used
 //!    only to fill gaps the first two leave behind.
 
+use crate::progress::{Monitor, Tier};
 use redbg_disasm::Decoder;
 use redbg_index::{Edge, XrefIndex};
 use redbg_model::{
@@ -85,12 +86,42 @@ pub fn analyze(
     executable: &[AddrRange],
     declared_starts: &[Va],
 ) -> Analysis {
+    analyze_watched(
+        memory,
+        decoder,
+        symbols,
+        entry,
+        executable,
+        declared_starts,
+        &Monitor::new(),
+    )
+    .unwrap_or_default()
+}
+
+/// Recursive descent that reports progress and can be stopped.
+///
+/// `None` when cancelled. A half-finished descent is not a smaller answer, it is a wrong
+/// one: the functions it did not reach would look like they do not exist (Law 9).
+///
+/// Progress is measured in functions rather than bytes, and the denominator grows as the
+/// walk discovers call targets. That makes the bar honest — it stalls or slips backwards on
+/// a binary that keeps revealing new work — rather than a smooth line to a number that was
+/// never known.
+pub fn analyze_watched(
+    memory: &dyn MemorySource,
+    decoder: &mut dyn Decoder,
+    symbols: &[Symbol],
+    entry: Option<Va>,
+    executable: &[AddrRange],
+    declared_starts: &[Va],
+    monitor: &Monitor,
+) -> Option<Analysis> {
     let mut stats = AnalysisStats::default();
     let mut edges: Vec<Edge> = Vec::new();
     let mut insn_starts: Vec<Va> = Vec::new();
     let mut labels: BTreeSet<Va> = BTreeSet::new();
     let mut visited: BTreeSet<u64> = BTreeSet::new();
-    let (seeds, seed_stats) = build_seeds(symbols, entry, executable, declared_starts);
+    let (seeds, extents, seed_stats) = build_seeds(symbols, entry, executable, declared_starts);
     stats.functions_from_symbols = seed_stats.0;
     stats.functions_declared = seed_stats.1;
 
@@ -99,8 +130,15 @@ pub fn analyze(
     let mut queue: VecDeque<Va> = seeds.keys().copied().collect();
     let mut discovered: BTreeSet<Va> = seeds.keys().copied().collect();
     let mut calls_made: BTreeMap<Va, u32> = BTreeMap::new();
+    monitor.begin(Tier::Descent, discovered.len() as u64);
 
     while let Some(func_start) = queue.pop_front() {
+        // Checked per function rather than per instruction: a function is a handful of
+        // microseconds, so this is responsive without putting an atomic load in the decode
+        // loop.
+        if monitor.is_cancelled() {
+            return None;
+        }
         // Calls found during the walk are collected here rather than pushed straight onto
         // the queue, so the walk does not need a mutable borrow of the queue and the stats
         // at the same time.
@@ -124,6 +162,8 @@ pub fn analyze(
                 stats.functions_from_calls = stats.functions_from_calls.saturating_add(1);
             }
         }
+        monitor.advance(Tier::Descent, 1);
+        monitor.set_total(Tier::Descent, discovered.len() as u64);
         if stats.blocks_walked >= MAX_BLOCKS {
             break;
         }
@@ -140,36 +180,216 @@ pub fn analyze(
         discovered.insert(va);
     }
 
+    let mut functions = materialise(&discovered, &seeds, &extents, &calls_made, executable);
+    bind_thunks(memory, decoder, symbols, &mut functions);
+
+    stats.edges = u32::try_from(edges.len()).unwrap_or(u32::MAX);
+    monitor.finish(Tier::Descent);
+    Some(Analysis {
+        functions,
+        xrefs: XrefIndex::build(&edges),
+        insn_starts,
+        labels,
+        stats,
+    })
+}
+
+/// How long a stub may be and still be recognised as one.
+///
+/// An ELF PLT entry is 16 bytes, a `.plt.sec` one the same, and a Windows import thunk is
+/// six. Anything longer is a function that happens to make an indirect jump.
+const MAX_THUNK_BYTES: u64 = 32;
+
+/// Name the stubs whose whole job is to jump into an imported function.
+///
+/// A PLT entry or a Windows import thunk contains no logic: it loads an address the loader
+/// filled in and jumps there. The import's name is attached to that slot, not to the stub,
+/// so without this pass a call to `malloc` reads as a call to `sub_2ecd0`, and the most
+/// informative thing in the listing — which library function is being called — is missing.
+///
+/// The binding follows the jump rather than assuming the platform's stub layout, so it works
+/// for a lazy ELF PLT, an IBT `.plt.sec` entry, an `adrp`/`ldr`/`br` sequence and an MSVC
+/// `jmp [__imp_x]` alike, and declines rather than guessing on anything it does not
+/// recognise.
+fn bind_thunks(
+    memory: &dyn MemorySource,
+    decoder: &mut dyn Decoder,
+    symbols: &[Symbol],
+    functions: &mut [Function],
+) {
+    let imports: BTreeMap<u64, &str> = symbols
+        .iter()
+        .filter(|s| s.is_import && s.va.raw() != 0)
+        .map(|s| (s.va.raw(), s.name.as_str()))
+        .collect();
+    if imports.is_empty() {
+        return;
+    }
+    for f in functions.iter_mut() {
+        if f.is_named || f.size.is_some_and(|n| n > MAX_THUNK_BYTES) {
+            continue;
+        }
+        let Some(name) = thunk_slot(memory, decoder, f).and_then(|slot| imports.get(&slot)) else {
+            continue;
+        };
+        f.name = (*name).to_string();
+        f.source = Provenance::Import;
+        f.is_named = true;
+    }
+}
+
+/// The address a stub's indirect branch reads its destination from, if that is all it does.
+///
+/// Two shapes, because the two families of ISA build the address differently:
+///
+/// - x86's `jmp qword ptr [rip + disp]` names the slot outright, and the decoder has already
+///   resolved it into a reference.
+/// - `AArch64` cannot encode a 64-bit displacement, so it splits the address across an `adrp`
+///   that produces a 4 KB page and an `ldr` that adds the offset within it. Only the page is
+///   a reference; taking it as the slot would name every stub in the page after whichever
+///   import happens to sit at its start, which is precisely the plausible-looking wrong
+///   answer Law 9 exists to prevent. So the offset is added back here.
+fn thunk_slot(memory: &dyn MemorySource, decoder: &mut dyn Decoder, f: &Function) -> Option<u64> {
+    let len = usize::try_from(f.size.unwrap_or(MAX_THUNK_BYTES).min(MAX_THUNK_BYTES)).ok()?;
+    let bytes = memory.read_slice(f.va, len).ok()?;
+    let mut offset = 0usize;
+    // Registers holding a computed address, and where a register's value was loaded from.
+    let mut base: BTreeMap<String, u64> = BTreeMap::new();
+    let mut loaded: BTreeMap<String, u64> = BTreeMap::new();
+
+    while offset < bytes.len() {
+        let insn = decoder.decode(bytes.get(offset..)?, f.va.offset(offset as u64))?;
+        let dest = first_operand(&insn.operands);
+
+        match insn.flow {
+            Flow::Fallthrough => {}
+            // The stub ends by jumping through what it loaded. A call would make it a
+            // wrapper, and a return means it computed something of its own.
+            Flow::Indirect | Flow::Jump(_) => {
+                if let Some(slot) = insn.refs.iter().find(|r| r.kind == RefKind::Read) {
+                    return Some(slot.to.raw());
+                }
+                return dest.and_then(|reg| loaded.get(reg)).copied();
+            }
+            _ => return None,
+        }
+
+        // A page-forming instruction: the decoder resolved the target, so take it verbatim
+        // rather than re-deriving it from the operand text.
+        if let (Some(reg), Some(r)) = (dest, insn.refs.first())
+            && matches!(insn.class, InsnClass::Move | InsnClass::Arithmetic)
+            && insn.refs.len() == 1
+        {
+            base.insert(reg.to_string(), r.to.raw());
+        }
+        if let Some(reg) = dest
+            && let Some((source, disp)) = memory_operand(&insn.operands)
+            && let Some(page) = base.get(source).copied()
+        {
+            let target = page.wrapping_add_signed(disp);
+            if insn.mnemonic.starts_with("ldr") || insn.mnemonic.starts_with("ldur") {
+                loaded.insert(reg.to_string(), target);
+            } else {
+                base.insert(reg.to_string(), target);
+            }
+        }
+        offset += usize::from(insn.len.max(1));
+    }
+    None
+}
+
+/// The destination register of an instruction, as the disassembler spells it.
+fn first_operand(operands: &str) -> Option<&str> {
+    let head = operands.split(',').next()?.trim();
+    (!head.is_empty() && !head.starts_with('[')).then_some(head)
+}
+
+/// `[reg, #disp]` or `[reg + disp]`, as `(reg, disp)`. `[reg]` is displacement zero.
+///
+/// Only a plain base-plus-constant form counts. An indexed or pre/post-indexed access is not
+/// how a stub reaches its slot, and reading one as if it were would invent an address.
+fn memory_operand(operands: &str) -> Option<(&str, i64)> {
+    let open = operands.find('[')?;
+    let rest = operands.get(open + 1..)?;
+    let close = rest.find(']')?;
+    let inside = rest.get(..close)?;
+    if rest
+        .get(close + 1..)
+        .is_some_and(|t| t.trim_start().starts_with('!'))
+    {
+        return None;
+    }
+    // AArch64 writes `[x16, #0x18]` and Intel `[rip + 0x18]`; both mean the same thing.
+    let mut parts = inside.splitn(2, [',', '+', '-']);
+    let reg = parts.next()?.trim();
+    if reg.is_empty() || reg.contains(' ') {
+        return None;
+    }
+    let Some(tail) = parts.next() else {
+        return Some((reg, 0));
+    };
+    let negated = inside
+        .get(reg.len()..)
+        .is_some_and(|t| t.trim_start().starts_with('-'));
+    let tail = tail.trim().trim_start_matches('#').trim();
+    let (tail, sign) = tail
+        .strip_prefix('-')
+        .map_or((tail, if negated { -1i64 } else { 1 }), |t| (t, -1));
+    let value = if let Some(hex) = tail.strip_prefix("0x") {
+        i64::from_str_radix(hex, 16).ok()?
+    } else {
+        tail.parse::<i64>().ok()?
+    };
+    Some((reg, sign * value))
+}
+
+/// Turn the discovered addresses into functions: name each from its seed, then give each an
+/// extent.
+fn materialise(
+    discovered: &BTreeSet<Va>,
+    seeds: &Seeds,
+    extents: &Extents,
+    calls_made: &BTreeMap<Va, u32>,
+    executable: &[AddrRange],
+) -> Vec<Function> {
     let mut functions: Vec<Function> = discovered
         .iter()
-        .map(|va| match seeds.get(va) {
-            Some((source, Some(name))) if name != "entry" => Function {
-                va: *va,
-                name: name.clone(),
-                size: None,
-                source: *source,
-                is_named: true,
-                calls_out: calls_made.get(va).copied().unwrap_or(0),
-            },
-            Some((source, _)) => Function {
-                va: *va,
-                name: Function::synthetic(*va),
-                size: None,
-                source: *source,
-                is_named: false,
-                calls_out: calls_made.get(va).copied().unwrap_or(0),
-            },
-            None => Function {
-                va: *va,
-                name: Function::synthetic(*va),
-                size: None,
-                source: Provenance::Heuristic,
-                is_named: false,
-                calls_out: calls_made.get(va).copied().unwrap_or(0),
-            },
+        .map(|va| {
+            let calls_out = calls_made.get(va).copied().unwrap_or(0);
+            match seeds.get(va) {
+                Some((source, Some(name))) if name != "entry" => Function {
+                    va: *va,
+                    name: name.clone(),
+                    size: None,
+                    source: *source,
+                    is_named: true,
+                    calls_out,
+                },
+                Some((source, _)) => Function {
+                    va: *va,
+                    name: Function::synthetic(*va),
+                    size: None,
+                    source: *source,
+                    is_named: false,
+                    calls_out,
+                },
+                None => Function {
+                    va: *va,
+                    name: Function::synthetic(*va),
+                    size: None,
+                    source: Provenance::Heuristic,
+                    is_named: false,
+                    calls_out,
+                },
+            }
         })
         .collect();
     functions.sort_by_key(|f| f.va.raw());
+
+    // Where the binary states a function's extent, an unnamed address inside it is a branch
+    // target the walk mistook for a start, not a function — on a Go binary that is most of
+    // what descent finds, because every `_func` covers its own jump tables.
+    functions.retain(|f| f.is_named || !inside_declared(extents, f.va.raw()));
 
     // Extents come from the gap to the next function start. Crude, and right far more often
     // than not: compilers lay functions out contiguously. Marked `None` where it would be a
@@ -192,23 +412,28 @@ pub fn analyze(
             (None, Some(limit)) => limit,
             (None, None) => continue,
         };
-        if end > f.va.raw() && end - f.va.raw() < 1 << 20 {
+        if let Some(declared) = extents.get(&f.va.raw()) {
+            f.size = Some(*declared);
+        } else if end > f.va.raw() && end - f.va.raw() < 1 << 20 {
             f.size = Some(end - f.va.raw());
         }
     }
+    functions
+}
 
-    stats.edges = u32::try_from(edges.len()).unwrap_or(u32::MAX);
-    Analysis {
-        functions,
-        xrefs: XrefIndex::build(&edges),
-        insn_starts,
-        labels,
-        stats,
-    }
+/// Does `va` fall strictly inside an extent the binary declared for some other function?
+fn inside_declared(extents: &Extents, va: u64) -> bool {
+    extents
+        .range(..va)
+        .next_back()
+        .is_some_and(|(start, size)| va < start.saturating_add(*size))
 }
 
 /// Addresses the binary itself says are function starts, with why we believe each.
 type Seeds = BTreeMap<Va, (Provenance, Option<String>)>;
+/// Extents the binary states outright — ELF's `st_size`, Go's function table. Ground truth,
+/// where the gap to the next start is only ever an inference.
+type Extents = BTreeMap<u64, u64>;
 /// `(from the symbol table, declared by the format)`.
 type SeedCounts = (u32, u32);
 
@@ -218,8 +443,9 @@ fn build_seeds(
     entry: Option<Va>,
     executable: &[AddrRange],
     declared_starts: &[Va],
-) -> (Seeds, SeedCounts) {
+) -> (Seeds, Extents, SeedCounts) {
     let mut seeds: BTreeMap<Va, (Provenance, Option<String>)> = BTreeMap::new();
+    let mut extents: Extents = BTreeMap::new();
     if let Some(entry) = entry {
         seeds.insert(entry, (Provenance::Symbol, Some("entry".into())));
     }
@@ -233,14 +459,10 @@ fn build_seeds(
         // `_acl_free`. One bound to a GOT slot instead is data, and `in_executable` is what
         // tells the two apart.
         if looks_like_code && in_executable(sym.va, executable) {
-            let source = if sym.is_import {
-                Provenance::Import
-            } else if sym.is_export {
-                Provenance::Export
-            } else {
-                Provenance::Symbol
-            };
-            seeds.insert(sym.va, (source, Some(sym.display_name().to_string())));
+            seeds.insert(sym.va, (sym.source, Some(sym.display_name().to_string())));
+            if let Some(size) = sym.size.filter(|s| *s > 0) {
+                extents.insert(sym.va.raw(), size);
+            }
         }
     }
     let from_symbols = u32::try_from(seeds.len()).unwrap_or(u32::MAX);
@@ -256,7 +478,7 @@ fn build_seeds(
     let declared = u32::try_from(seeds.len())
         .unwrap_or(u32::MAX)
         .saturating_sub(from_symbols);
-    (seeds, (from_symbols, declared))
+    (seeds, extents, (from_symbols, declared))
 }
 
 /// Walk one function's basic blocks, following branches within it.
@@ -732,4 +954,147 @@ fn parse_imm(text: &str) -> Option<u64> {
         return u64::from_str_radix(hex, 16).ok();
     }
     t.parse().ok()
+}
+
+#[cfg(test)]
+mod thunk_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    use redbg_disasm::CapstoneDecoder;
+    use redbg_model::{Endian, Perms, RedbgError, Region, Result};
+    use std::borrow::Cow;
+
+    struct Code {
+        base: Va,
+        bytes: Vec<u8>,
+        regions: Vec<Region>,
+    }
+
+    impl Code {
+        fn new(base: Va, bytes: Vec<u8>) -> Self {
+            let regions = vec![Region {
+                range: AddrRange::new(base, bytes.len() as u64),
+                perms: Perms::RX,
+                name: "plt".into(),
+                has_bytes: true,
+            }];
+            Self {
+                base,
+                bytes,
+                regions,
+            }
+        }
+    }
+
+    impl MemorySource for Code {
+        fn regions(&self) -> &[Region] {
+            &self.regions
+        }
+        fn read(&self, va: Va, buf: &mut [u8]) -> Result<usize> {
+            let s = self.read_slice(va, buf.len())?;
+            let n = s.len().min(buf.len());
+            buf.get_mut(..n)
+                .zip(s.get(..n))
+                .map(|(d, s)| d.copy_from_slice(s))
+                .ok_or_else(|| RedbgError::new(redbg_model::ErrorCode::NotFound, "short"))?;
+            Ok(n)
+        }
+        fn read_slice(&self, va: Va, len: usize) -> Result<Cow<'_, [u8]>> {
+            let off = usize::try_from(va.raw().saturating_sub(self.base.raw())).unwrap_or(0);
+            let end = off.saturating_add(len).min(self.bytes.len());
+            self.bytes
+                .get(off..end)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| RedbgError::new(redbg_model::ErrorCode::NotFound, "unmapped"))
+        }
+    }
+
+    fn import(va: u64, name: &str) -> Symbol {
+        Symbol {
+            demangled: None,
+            name: name.into(),
+            va: Va(va),
+            size: None,
+            kind: SymbolKind::Thunk,
+            source: Provenance::Import,
+            is_import: true,
+            is_export: false,
+        }
+    }
+
+    fn stub(va: u64, size: u64) -> Function {
+        Function {
+            va: Va(va),
+            name: Function::synthetic(Va(va)),
+            size: Some(size),
+            source: Provenance::Heuristic,
+            is_named: false,
+            calls_out: 0,
+        }
+    }
+
+    #[test]
+    fn an_x86_import_thunk_takes_the_name_of_its_slot() {
+        // jmp qword ptr [rip + 0x10]  — the slot is the next instruction's address plus the
+        // displacement, so 0x1006 + 0x10 = 0x1016.
+        let code = Code::new(Va(0x1000), vec![0xff, 0x25, 0x10, 0x00, 0x00, 0x00]);
+        let mut d = CapstoneDecoder::new(Arch::X86_64, Endian::Little, true).unwrap();
+        let mut fns = vec![stub(0x1000, 6)];
+        bind_thunks(&code, &mut d, &[import(0x1016, "kernel32!Sleep")], &mut fns);
+
+        assert_eq!(fns[0].name, "kernel32!Sleep");
+        assert_eq!(fns[0].source, Provenance::Import);
+        assert!(fns[0].is_named);
+    }
+
+    /// `AArch64` splits the slot address across `adrp` and `ldr`. Only the page is a
+    /// reference, so a pass that stopped there would name every stub in the page after
+    /// whichever import sits at its start.
+    #[test]
+    fn an_aarch64_plt_stub_resolves_past_the_page_to_the_slot() {
+        // adrp x16, #0x2000 ; ldr x17, [x16, #0x18] ; add x16, x16, #0x18 ; br x17
+        let code = Code::new(
+            Va(0x1000),
+            vec![
+                0x10, 0x00, 0x00, 0xb0, // adrp x16, #0x2000
+                0x11, 0x0e, 0x40, 0xf9, // ldr  x17, [x16, #0x18]
+                0x10, 0x62, 0x00, 0x91, // add  x16, x16, #0x18
+                0x20, 0x02, 0x1f, 0xd6, // br   x17
+            ],
+        );
+        let mut d = CapstoneDecoder::new(Arch::Aarch64, Endian::Little, true).unwrap();
+        let mut fns = vec![stub(0x1000, 16)];
+        // Two imports in the same page: only the one at the loaded offset may win.
+        bind_thunks(
+            &code,
+            &mut d,
+            &[import(0x2000, "wrong"), import(0x2018, "memcpy")],
+            &mut fns,
+        );
+        assert_eq!(fns[0].name, "memcpy");
+    }
+
+    #[test]
+    fn a_function_that_merely_jumps_indirectly_is_left_alone() {
+        // blr x8 with nothing loaded: an indirect call through a computed pointer is not a
+        // thunk, and naming it after a nearby import would be an invention.
+        let code = Code::new(Va(0x1000), vec![0x00, 0x01, 0x3f, 0xd6]);
+        let mut d = CapstoneDecoder::new(Arch::Aarch64, Endian::Little, true).unwrap();
+        let mut fns = vec![stub(0x1000, 4)];
+        bind_thunks(&code, &mut d, &[import(0x2000, "memcpy")], &mut fns);
+        assert_eq!(fns[0].name, "sub_1000");
+        assert!(!fns[0].is_named);
+    }
+
+    #[test]
+    fn memory_operands_yield_their_base_and_displacement() {
+        assert_eq!(memory_operand("x17, [x16, #0x18]"), Some(("x16", 0x18)));
+        assert_eq!(memory_operand("x17, [x16]"), Some(("x16", 0)));
+        assert_eq!(memory_operand("x17, [x16, #-8]"), Some(("x16", -8)));
+        assert_eq!(memory_operand("qword ptr [rip + 16]"), Some(("rip", 16)));
+        // Pre-indexed writes back to the base; treating it as a plain load would be wrong
+        // about both the address and the register afterwards.
+        assert_eq!(memory_operand("x17, [x16, #8]!"), None);
+        assert_eq!(memory_operand("x1, x2"), None);
+    }
 }

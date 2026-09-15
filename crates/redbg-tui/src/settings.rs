@@ -42,6 +42,11 @@ pub struct Settings {
     pub show_xrefs: bool,
     pub show_comments: bool,
     pub show_panel: bool,
+    /// Report mouse events to redbg. On, the panes are clickable; off, the terminal keeps
+    /// its own click-and-drag text selection, which is the only way to copy from the screen.
+    pub mouse: bool,
+    /// Index into [`crate::theme::THEMES`].
+    pub theme: usize,
     /// Index into the available decompiler list.
     pub decompiler: usize,
     /// Run the decompiler as soon as a binary is opened.
@@ -56,6 +61,8 @@ impl Default for Settings {
             show_xrefs: true,
             show_comments: true,
             show_panel: true,
+            mouse: true,
+            theme: 0,
             decompiler: 0,
             decompile_on_open: false,
         }
@@ -70,14 +77,24 @@ impl Settings {
     /// where a preference goes to survive a restart.
     #[must_use]
     pub fn from_config(config: &redbg_engine::Config) -> Self {
+        // Unset, or a name this build does not know, lands on `none` rather than on
+        // whichever tool happens to be first in the list.
         let decompiler = DECOMPILERS
             .iter()
             .position(|name| *name == config.external.decompiler)
             .unwrap_or(0);
+        // An unrecognised theme name falls back to the default rather than to whatever sits
+        // at index zero by accident — which is the same thing here, but says so on purpose.
+        let theme = crate::theme::THEMES
+            .iter()
+            .position(|name| *name == config.ui.theme)
+            .unwrap_or(0);
         Self {
+            theme,
             show_bytes: config.ui.bytes.show,
             bytes_width: usize::from(config.ui.bytes.width).clamp(1, 24),
             show_panel: config.ui.side_panel_ratio > 0.0,
+            mouse: config.ui.mouse,
             decompiler,
             decompile_on_open: config.external.decompile_on_open,
             ..Self::default()
@@ -85,8 +102,12 @@ impl Settings {
     }
 }
 
-/// The decompilers redbg knows how to drive, in the order they are offered.
-pub const DECOMPILERS: [&str; 4] = ["ghidra", "binaryninja", "ida", "radare2"];
+/// What the decompiler setting can be, in the order they are offered.
+///
+/// `none` first, and the fallback for anything unrecognised: until `redbg setup` has been
+/// run there is no chosen decompiler, and reading an unset setting as a particular tool is
+/// exactly the guess Law 9 forbids.
+pub const DECOMPILERS: [&str; 3] = ["none", "ida", "ghidra"];
 
 /// One editable row.
 enum Field {
@@ -146,6 +167,7 @@ impl SettingsDialog {
                 "Show cross-references" => settings.show_xrefs = !settings.show_xrefs,
                 "Show comments" => settings.show_comments = !settings.show_comments,
                 "Show side panel" => settings.show_panel = !settings.show_panel,
+                "Capture the mouse" => settings.mouse = !settings.mouse,
                 "Decompile on open" => {
                     settings.decompile_on_open = !settings.decompile_on_open;
                 }
@@ -157,11 +179,18 @@ impl SettingsDialog {
                 let hi = i64::try_from(*max).unwrap_or(24);
                 settings.bytes_width = usize::try_from(next.clamp(lo, hi)).unwrap_or(8);
             }
-            Field::Choice(_, _, options) => {
+            // More than one choice row exists now, so the label says which it is; a
+            // hardcoded field here would have moved the decompiler when the theme was
+            // adjusted.
+            Field::Choice(label, _, options) => {
+                let slot = match *label {
+                    "Theme" => &mut settings.theme,
+                    "Pseudocode from" => &mut settings.decompiler,
+                    _ => return,
+                };
                 let count = i64::try_from(options.len()).unwrap_or(1);
-                let here = i64::try_from(settings.decompiler).unwrap_or(0);
-                settings.decompiler =
-                    usize::try_from((here + delta).rem_euclid(count)).unwrap_or(0);
+                let here = i64::try_from(*slot).unwrap_or(0);
+                *slot = usize::try_from((here + delta).rem_euclid(count)).unwrap_or(0);
             }
             Field::Note(_) => {}
         }
@@ -170,11 +199,15 @@ impl SettingsDialog {
     fn fields(&self, settings: &Settings, tools: &[ToolRow]) -> Vec<Field> {
         match self.tab() {
             SettingsTab::Display => vec![
+                Field::Choice("Theme", settings.theme, &crate::theme::THEMES),
                 Field::Toggle("Show instruction bytes", settings.show_bytes),
                 Field::Number("Bytes per line", settings.bytes_width, 1, 24),
                 Field::Toggle("Show cross-references", settings.show_xrefs),
                 Field::Toggle("Show comments", settings.show_comments),
                 Field::Toggle("Show side panel", settings.show_panel),
+                Field::Toggle("Capture the mouse", settings.mouse),
+                Field::Note("Capture makes the panes clickable; turning it off"),
+                Field::Note("gives the terminal back its text selection."),
             ],
             SettingsTab::Dependencies => {
                 if tools.is_empty() {
@@ -189,6 +222,7 @@ impl SettingsDialog {
                 Field::Note(""),
                 Field::Note("The chosen tool is used, or an error is shown."),
                 Field::Note("redbg never silently substitutes another one."),
+                Field::Note("`redbg setup` sets the default for every session."),
             ],
         }
     }
@@ -214,7 +248,8 @@ impl SettingsDialog {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" Settings ")
-            .border_style(theme.border(true));
+            .border_style(theme.border(true))
+            .style(Style::default().bg(theme.bg));
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
 
@@ -382,7 +417,8 @@ mod tests {
     #[test]
     fn toggles_flip() {
         let mut s = Settings::default();
-        let d = SettingsDialog::new();
+        let mut d = SettingsDialog::new();
+        d.selected = 1; // Show instruction bytes, below the Theme row
         assert!(s.show_bytes);
         d.adjust(&mut s, &[], 1);
         assert!(!s.show_bytes);
@@ -394,7 +430,7 @@ mod tests {
     fn byte_width_is_clamped_to_a_usable_range() {
         let mut s = Settings::default();
         let mut d = SettingsDialog::new();
-        d.selected = 1; // Bytes per line
+        d.selected = 2; // Bytes per line
         for _ in 0..50 {
             d.adjust(&mut s, &[], 1);
         }
@@ -409,11 +445,60 @@ mod tests {
     }
 
     #[test]
+    fn the_theme_row_moves_the_theme_and_not_the_decompiler() {
+        // Two choice rows exist; adjusting one must not move the other.
+        let mut s = Settings::default();
+        let mut d = SettingsDialog::new();
+        d.tab = 0; // Display, where Theme is the first row
+        d.selected = 0;
+        let decompiler_before = s.decompiler;
+        d.adjust(&mut s, &[], 1);
+        assert_eq!(s.theme, 1, "the theme moved");
+        assert_eq!(s.decompiler, decompiler_before, "the decompiler did not");
+    }
+
+    #[test]
+    fn the_theme_choice_wraps_through_every_theme() {
+        let mut s = Settings::default();
+        let mut d = SettingsDialog::new();
+        d.tab = 0;
+        d.selected = 0;
+        assert_eq!(crate::theme::THEMES.get(s.theme), Some(&"dark"));
+        d.adjust(&mut s, &[], -1);
+        assert_eq!(s.theme, crate::theme::THEMES.len() - 1, "wraps backwards");
+        d.adjust(&mut s, &[], 1);
+        assert_eq!(s.theme, 0);
+    }
+
+    #[test]
+    fn a_configured_theme_name_selects_it() {
+        let mut config = redbg_engine::Config::default();
+        config.ui.theme = "monokai".into();
+        assert_eq!(
+            crate::theme::THEMES.get(Settings::from_config(&config).theme),
+            Some(&"monokai")
+        );
+        // `mono` is a preference like any other; NO_COLOR no longer writes it into config,
+        // it overrides at render time.
+        config.ui.theme = "mono".into();
+        assert_eq!(
+            crate::theme::THEMES.get(Settings::from_config(&config).theme),
+            Some(&"mono")
+        );
+        // Something unrecognised falls back to the default rather than to a random palette.
+        config.ui.theme = "nonesuch".into();
+        assert_eq!(
+            crate::theme::THEMES.get(Settings::from_config(&config).theme),
+            Some(&"dark")
+        );
+    }
+
+    #[test]
     fn decompiler_choice_wraps() {
         let mut s = Settings::default();
         let mut d = SettingsDialog::new();
         d.tab = 2;
-        assert_eq!(DECOMPILERS.get(s.decompiler), Some(&"ghidra"));
+        assert_eq!(DECOMPILERS.get(s.decompiler), Some(&"none"));
         d.adjust(&mut s, &[], -1);
         assert_eq!(s.decompiler, DECOMPILERS.len() - 1, "wraps backwards");
         d.adjust(&mut s, &[], 1);
@@ -449,5 +534,37 @@ mod tests {
             s.decompiler, before,
             "explanatory text must not change anything"
         );
+    }
+}
+
+#[cfg(test)]
+mod display_preview {
+    #![allow(clippy::unwrap_used)]
+    use super::{Settings, SettingsDialog};
+    use crate::theme::Theme;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    #[ignore = "prints the Display tab: cargo test -p redbg-tui display_tab_preview -- --ignored --nocapture"]
+    fn display_tab_preview() {
+        let settings = Settings {
+            theme: 1, // monokai
+            ..Settings::default()
+        };
+        let dialog = SettingsDialog::new();
+        let backend = TestBackend::new(80, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            dialog.render(f, area, &Theme::dark(), &settings, &[]);
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            let line: String = (0..buf.area.width)
+                .map(|x| buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol))
+                .collect();
+            println!("{}", line.trim_end());
+        }
     }
 }

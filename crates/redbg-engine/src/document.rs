@@ -5,12 +5,13 @@
 //! itself is a bug waiting for the two to disagree.
 
 use crate::search::{Hit, SearchResults, find_bytes};
-use redbg_analysis::SweepStats;
+use redbg_analysis::{Monitor, SweepStats};
 use redbg_binfmt::{LoadOptions, LoadedImage};
 use redbg_disasm::{CapstoneDecoder, Decoder, decode_all};
 use redbg_index::{CodeIndex, CodeIndexBuilder};
 use redbg_model::{
-    Arch, ErrorCode, Instruction, MemorySource, RedbgError, Result, Section, Symbol, Va,
+    Arch, ErrorCode, FieldInstance, Instruction, MemorySource, RedbgError, Result, Section, Symbol,
+    Va,
 };
 use std::path::{Path, PathBuf};
 
@@ -26,11 +27,13 @@ fn hex(bytes: &[u8]) -> String {
 /// Read back [`hex`].
 fn unhex(text: &str) -> Option<Vec<u8>> {
     let digits: Vec<char> = text.chars().collect();
-    if digits.is_empty() || digits.len() % 2 != 0 {
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
         return None;
     }
     digits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let hi = pair.first()?.to_digit(16)?;
             let lo = pair.get(1)?.to_digit(16)?;
@@ -50,6 +53,7 @@ pub struct Document {
     session: Option<redbg_session::SessionDb>,
     session_dir: Option<PathBuf>,
     marks: redbg_model::Marks,
+    types: redbg_model::TypeStore,
     session_warning: Option<String>,
     carve: Option<Vec<redbg_extern::Finding>>,
     entropy: Option<redbg_analysis::EntropyMap>,
@@ -75,6 +79,9 @@ const MAX_UNDO: usize = 256;
 static EMPTY_ENTROPY: std::sync::LazyLock<redbg_analysis::EntropyMap> =
     std::sync::LazyLock::new(redbg_analysis::EntropyMap::default);
 
+/// Where the cursor's last position is filed in the session's state table.
+const CURSOR_KEY: &str = "cursor";
+
 /// How far a function with no known extent is assumed to reach.
 const UNKNOWN_EXTENT_LIMIT: u64 = 0x1000;
 
@@ -82,6 +89,125 @@ const UNKNOWN_EXTENT_LIMIT: u64 = 0x1000;
 const MIN_STRING_LEN: usize = 4;
 /// A cap, so a pathological input cannot exhaust memory before the first frame.
 const MAX_STRINGS: usize = 500_000;
+
+/// What a cold analysis produces, and what the snapshot stores.
+pub(crate) struct Analyzed {
+    pub(crate) index: CodeIndex,
+    pub(crate) sweep: SweepStats,
+    pub(crate) analysis: redbg_analysis::Analysis,
+    pub(crate) strings: redbg_analysis::StringTable,
+}
+
+/// Analyse from scratch and leave a snapshot behind for the next open.
+fn analyse_and_save(
+    image: &LoadedImage,
+    path: Option<&Path>,
+    key: &str,
+    monitor: &Monitor,
+) -> Result<Analyzed> {
+    let fresh = analyse(image, monitor)?;
+    if let Some(path) = path {
+        crate::snapshot::save(
+            path,
+            key,
+            &crate::snapshot::SnapshotRef {
+                index: &fresh.index,
+                sweep: fresh.sweep,
+                analysis: &fresh.analysis,
+                strings: &fresh.strings,
+            },
+        );
+    }
+    Ok(fresh)
+}
+
+/// Run the analysis tiers from scratch (PLAN.md §7.5). Seconds on a large binary, which is
+/// why the result is snapshotted.
+///
+/// T3 runs alongside T2 rather than after it: string extraction reads data sections and
+/// descent reads code, so they contend for nothing, and on a large binary T3 finishes long
+/// before T2 does. T1 has to come first — descent merges into the bitmap the sweep built.
+pub(crate) fn analyse(image: &LoadedImage, monitor: &Monitor) -> Result<Analyzed> {
+    // Sweep the executable ranges so navigation is exact from the first frame. The sweep
+    // uses its own detail-free decoder, because it needs only instruction lengths and
+    // turning detail off roughly doubles its throughput.
+    let executable = image.executable_ranges();
+    let (swept, sweep) = redbg_analysis::sweep_parallel(
+        image,
+        image.arch,
+        image.endian,
+        &executable,
+        redbg_analysis::default_budget(image.arch),
+        monitor,
+    )
+    .ok_or_else(cancelled)?;
+
+    // T2: follow control flow to find the functions the symbol table does not declare, and
+    // build the reference graph. This is what makes a stripped binary navigable — /bin/ls
+    // on macOS declares exactly one symbol.
+    let (analysis, strings) = std::thread::scope(|scope| {
+        let strings = scope.spawn(|| {
+            redbg_analysis::strings::scan_watched(
+                image,
+                &string_ranges(image),
+                MIN_STRING_LEN,
+                MAX_STRINGS,
+                monitor,
+            )
+        });
+        let analysis = CapstoneDecoder::new(image.arch, image.endian, true).map(|mut d| {
+            redbg_analysis::functions::analyze_watched(
+                image,
+                &mut d,
+                &image.symbols,
+                image.entry,
+                &executable,
+                &image.function_starts,
+                monitor,
+            )
+        });
+        (analysis, strings.join().ok().flatten())
+    });
+
+    let mut analysis = analysis?.ok_or_else(cancelled)?;
+    let mut strings = strings.ok_or_else(cancelled)?;
+
+    // T3b: the strings that have no terminator. This has to follow descent rather than run
+    // beside it, because what makes them recoverable is knowing which addresses the code
+    // refers to — without that a Go or Rust binary's literals are one unbroken run of text.
+    let ranges = string_ranges(image);
+    let referenced: Vec<redbg_model::Va> = analysis.xrefs.reverse_raw().keys.to_vec();
+    strings.merge(redbg_analysis::strings::scan_delimited(
+        image,
+        &redbg_analysis::strings::Delimited {
+            ranges: &ranges,
+            referenced: &referenced,
+            ptr_size: image.bits / 8,
+            endian: image.endian,
+            min_len: MIN_STRING_LEN,
+            max_strings: MAX_STRINGS,
+        },
+    ));
+
+    // Merge the starts descent found into the boundary index. Descent is the authority: it
+    // follows real control flow, where the sweep only walks forward and can drift into data.
+    let mut builder = CodeIndexBuilder::new(&executable);
+    for va in swept.iter_starts() {
+        builder.mark(va);
+    }
+    builder.mark_all(analysis.insn_starts.drain(..));
+
+    Ok(Analyzed {
+        index: builder.build(),
+        sweep,
+        analysis,
+        strings,
+    })
+}
+
+fn cancelled() -> redbg_model::RedbgError {
+    redbg_model::RedbgError::new(redbg_model::ErrorCode::Cancelled, "analysis cancelled")
+}
 
 /// Ranges worth scanning for strings: data sections that are actually present in the file.
 ///
@@ -126,6 +252,9 @@ impl Document {
     /// never written would walk to the start of the section on every keypress.
     const DATAFLOW_LIMIT: usize = 4096;
 
+    /// How often a running search asks whether it has been cancelled.
+    const CANCEL_CHECK: usize = 4096;
+
     /// Open a binary: parse it, map it, and build an empty index over its code.
     ///
     /// The index is populated by the sweep, which is a later phase. Until then navigation
@@ -141,70 +270,72 @@ impl Document {
         doc.session = None;
         doc.session_dir = None;
         doc.marks = redbg_model::Marks::default();
+        doc.types = redbg_model::TypeStore::default();
         doc.undo_stack.clear();
         doc.redo_stack.clear();
         Ok(doc)
     }
 
     pub fn open(path: impl AsRef<Path>, options: &LoadOptions) -> Result<Self> {
-        let image = LoadedImage::open(path, options)?;
+        Self::open_watched(path, options, &Monitor::new())
+    }
+
+    /// Open with a watcher: analysis reports its tiers' progress into `monitor` and stops
+    /// when `monitor` is cancelled, in which case this returns `ErrorCode::Cancelled`.
+    ///
+    /// A warm open does no analysis at all — the snapshot is read back whole — so every tier
+    /// reports finished immediately rather than flashing a bar nobody can see, and there is
+    /// nothing for a cancel to stop.
+    pub fn open_watched(
+        path: impl AsRef<Path>,
+        options: &LoadOptions,
+        monitor: &Monitor,
+    ) -> Result<Self> {
+        let mut image = LoadedImage::open(path, options)?;
+        // A stripped Go binary declares almost no symbols but still carries the runtime's
+        // own function table. Merging it before analysis is what lets descent name what it
+        // finds, rather than leaving a listing of `sub_*` next to a table full of names.
+        image.add_symbols(redbg_analysis::golang::recovered_symbols(&image));
         let decoder = CapstoneDecoder::new(image.arch, image.endian, true)?;
-
-        // Sweep the executable ranges so navigation is exact from the first frame. The
-        // sweep uses its own detail-free decoder, because it needs only instruction
-        // lengths and turning detail off roughly doubles its throughput.
-        let ranges = image.executable_ranges();
-        let (index, sweep) = match CapstoneDecoder::new(image.arch, image.endian, false) {
-            Ok(mut fast) => redbg_analysis::sweep(
-                &image,
-                &mut fast,
-                &ranges,
-                redbg_analysis::default_budget(image.arch),
-            ),
-            // Nothing to sweep with: navigation falls back to decoding forward from a
-            // known address, which is slower but never wrong.
-            Err(_) => (
-                CodeIndexBuilder::new(&ranges).build(),
-                SweepStats::default(),
-            ),
-        };
-        // T2: follow control flow to find the functions the symbol table does not declare,
-        // and build the reference graph. This is what makes a stripped binary navigable —
-        // /bin/ls on macOS declares exactly one symbol.
-        let mut analysis = {
-            let mut d = CapstoneDecoder::new(image.arch, image.endian, true)?;
-            redbg_analysis::analyze(
-                &image,
-                &mut d,
-                &image.symbols,
-                image.entry,
-                &ranges,
-                &image.function_starts,
-            )
-        };
-
-        // Merge the starts descent found into the boundary index. Descent is the authority:
-        // it follows real control flow, where the sweep only walks forward and can drift
-        // into data.
-        let mut builder = CodeIndexBuilder::new(&ranges);
-        for va in index.iter_starts() {
-            builder.mark(va);
-        }
-        builder.mark_all(analysis.insn_starts.drain(..));
-        let index = builder.build();
-
-        let strings = redbg_analysis::strings::scan(
-            &image,
-            &string_ranges(&image),
-            MIN_STRING_LEN,
-            MAX_STRINGS,
-        );
 
         // The session store is keyed by the binary's content hash, so marks follow the file
         // when it moves or is renamed. A store that cannot be opened is reported once and
         // the session then runs in memory: losing bookmarks is bad, but refusing to open
         // the binary at all because a directory is read-only would be worse.
+        //
+        // Opened before analysis rather than after, because the session directory is also
+        // where the analysis snapshot lives.
         let (session, session_dir, marks, session_warning) = open_session(&image);
+
+        let snapshot_key = crate::snapshot::key(&image, &content_hash(&image));
+        let snapshot_path = session_dir.as_deref().map(crate::snapshot::path_in);
+        let cached = snapshot_path
+            .as_deref()
+            .and_then(|p| crate::snapshot::load(p, &snapshot_key));
+
+        let Analyzed {
+            index,
+            sweep,
+            analysis,
+            strings,
+        } = if let Some(s) = cached {
+            monitor.finish_all();
+            Analyzed {
+                index: s.index,
+                sweep: s.sweep,
+                analysis: s.analysis,
+                strings: s.strings,
+            }
+        } else {
+            analyse_and_save(&image, snapshot_path.as_deref(), &snapshot_key, monitor)?
+        };
+
+        // Types are user work, loaded with the rest of the session; an unreadable store is
+        // an empty one, consistent with how marks degrade.
+        let types = session
+            .as_ref()
+            .and_then(|db| db.load_types().ok())
+            .unwrap_or_default();
 
         Ok(Self {
             image,
@@ -216,6 +347,7 @@ impl Document {
             session,
             session_dir,
             marks,
+            types,
             session_warning,
             carve: None,
             entropy: None,
@@ -223,6 +355,28 @@ impl Document {
             redo_stack: Vec::new(),
             swapped: std::collections::BTreeMap::new(),
         })
+    }
+
+    /// Remember where the cursor was left, so reopening this binary lands there.
+    ///
+    /// The rest of a session is written as it is made — a mark reaches the database the
+    /// moment it is typed — so this is the one thing a close has to put away. Failing to
+    /// write it is not worth reporting: the next open starts at the entry point, which is
+    /// where it started before there was anything to remember.
+    pub fn remember_cursor(&self, va: Va) {
+        if let Some(db) = &self.session {
+            let _ = db.set_state(CURSOR_KEY, &format!("{:#x}", va.raw()));
+        }
+    }
+
+    /// Where the cursor was when this binary was last closed.
+    pub fn last_cursor(&self) -> Option<Va> {
+        let text = self.session.as_ref()?.state(CURSOR_KEY)?;
+        let raw = u64::from_str_radix(text.strip_prefix("0x")?, 16).ok()?;
+        // A remembered address in a binary that has since changed shape is not an error,
+        // it is simply stale — and opening somewhere unmapped would be worse than the
+        // entry point.
+        self.is_mapped(Va::new(raw)).then_some(Va::new(raw))
     }
 
     /// Where a provider may keep its working files for this session.
@@ -254,6 +408,15 @@ impl Document {
     /// this collects the whole body's calls — which is what "this function has 16 outgoing
     /// references" means when the panel says so.
     pub fn references(&self, va: Va, limit: usize) -> Vec<Reference> {
+        self.references_capped(va, limit).0
+    }
+
+    /// References to and from `va`, at most `limit` of them, and how many more there are.
+    ///
+    /// The count matters because the cap is not a detail: a function with two hundred
+    /// callers shown as thirty-two looks like a function with thirty-two callers. Anything
+    /// that truncates has to say so (Law 9), so the caller gets the number it dropped.
+    pub fn references_capped(&self, va: Va, limit: usize) -> (Vec<Reference>, usize) {
         let mut out: Vec<Reference> = self
             .analysis
             .xrefs
@@ -295,8 +458,9 @@ impl Document {
 
         out.sort_by_key(|r| (r.addr.raw(), r.direction as u8));
         out.dedup_by_key(|r| (r.addr.raw(), r.direction as u8, r.kind as u8));
+        let hidden = out.len().saturating_sub(limit);
         out.truncate(limit);
-        out
+        (out, hidden)
     }
 
     /// How many references touch `va` in both directions.
@@ -505,6 +669,203 @@ impl Document {
         &self.marks
     }
 
+    /// The types the user has defined for this binary.
+    pub const fn types(&self) -> &redbg_model::TypeStore {
+        &self.types
+    }
+
+    /// Define or replace a type, persisting it as user work.
+    pub fn define_type(&mut self, def: redbg_model::TypeDef) -> Result<()> {
+        if let Some(db) = &self.session {
+            db.save_type(&def)?;
+        }
+        self.types.insert(def);
+        Ok(())
+    }
+
+    /// Remove a type by name. Returns whether it was there.
+    pub fn remove_type(&mut self, name: &str) -> Result<bool> {
+        if let Some(db) = &self.session {
+            db.delete_type(name)?;
+        }
+        Ok(self.types.remove(name))
+    }
+
+    /// Apply a type at an address, so its shape can be laid over that memory.
+    ///
+    /// The type must be one that describes a value — a struct or an alias, not a bare
+    /// prototype — and must be defined already: applying a name that resolves to nothing
+    /// would record a binding that can never lay out.
+    pub fn apply_type(&mut self, va: Va, type_name: &str) -> Result<()> {
+        let def = self.types.get(type_name).ok_or_else(|| {
+            RedbgError::new(
+                ErrorCode::NotFound,
+                format!("no type named {type_name:?} is defined"),
+            )
+            .with_hint("define it with `redbg type add`, or `redbg type list` to see them")
+        })?;
+        if matches!(def, redbg_model::TypeDef::Prototype(_)) {
+            return Err(RedbgError::new(
+                ErrorCode::InvalidArgument,
+                format!("{type_name:?} is a function prototype, not a value type"),
+            )
+            .with_hint("apply a prototype to a function with `redbg type sig` instead"));
+        }
+        if let Some(db) = &self.session {
+            db.set_type_binding(va, type_name)?;
+        }
+        Ok(())
+    }
+
+    /// Bind a function prototype to a function's address.
+    ///
+    /// The same binding table as [`Self::apply_type`], because "this address has this type"
+    /// is one fact either way; what differs is that a prototype describes the code at the
+    /// address rather than the bytes there, so it is applied with its own verb and read back
+    /// by [`Self::signature_at`].
+    pub fn apply_signature(&mut self, va: Va, type_name: &str) -> Result<()> {
+        let def = self.types.get(type_name).ok_or_else(|| {
+            RedbgError::new(
+                ErrorCode::NotFound,
+                format!("no type named {type_name:?} is defined"),
+            )
+            .with_hint("define one with `redbg type add \"fn name(...) -> ret;\"`")
+        })?;
+        if !matches!(def, redbg_model::TypeDef::Prototype(_)) {
+            return Err(RedbgError::new(
+                ErrorCode::InvalidArgument,
+                format!("{type_name:?} is not a function prototype"),
+            )
+            .with_hint("apply a struct to an address with `redbg type apply`"));
+        }
+        if let Some(db) = &self.session {
+            db.set_type_binding(va, type_name)?;
+        }
+        Ok(())
+    }
+
+    /// The prototype bound to this address, if one is.
+    pub fn signature_at(&self, va: Va) -> Option<&redbg_model::Prototype> {
+        let name = self
+            .type_bindings()
+            .into_iter()
+            .find(|(bound, _)| *bound == va)
+            .map(|(_, ty)| ty)?;
+        match self.types.get(&name)? {
+            redbg_model::TypeDef::Prototype(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Follow `reg` forward from `start`, naming every field of `type_name` it touches.
+    ///
+    /// This is what a struct type is *for*: applied to the register holding a pointer, it
+    /// turns `[rdi + 0x60]` into `priority`. The walk stops when the register is written,
+    /// because past that point it no longer holds the object the type described — attributing
+    /// later accesses to it would be the confident-but-wrong answer. It is a straight-line
+    /// trace for the same reason: redbg's dataflow follows the listing, not the control-flow
+    /// graph, so a branch is where honest knowledge ends.
+    pub fn trace_type(
+        &mut self,
+        start: Va,
+        reg: &str,
+        type_name: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::typeflow::FieldAccess>> {
+        let Some(redbg_model::TypeDef::Struct(def)) = self.types.get(type_name).cloned() else {
+            return Err(RedbgError::new(
+                ErrorCode::NotFound,
+                format!("{type_name:?} is not a struct that can be traced"),
+            )
+            .with_hint("define one with `redbg type add \"struct ... { ... }\"`"));
+        };
+        let store = self.types.clone();
+        let insns = self.disassemble(start, limit.clamp(1, 4096))?;
+
+        let mut out = Vec::new();
+        for insn in insns {
+            let text = format!("{} {}", insn.mnemonic, insn.operands);
+            if let Some(offset) = crate::typeflow::displacement(&insn.operands, reg) {
+                let found = crate::typeflow::field_at(&def, &store, offset);
+                out.push(crate::typeflow::FieldAccess {
+                    va: format!("{:#x}", insn.va.raw()),
+                    text: text.trim().to_string(),
+                    offset,
+                    field: found.as_ref().map(|(n, _, _)| n.clone()),
+                    ty: found.as_ref().map(|(_, t, _)| t.render()),
+                    interior: found.as_ref().is_some_and(|(_, _, i)| *i),
+                });
+            }
+            // The access is recorded before the kill check, because an instruction can read
+            // through the pointer and overwrite it in one go (`mov rdi, [rdi + 8]`).
+            if self
+                .registers_at(insn.va)
+                .is_some_and(|used| used.writes(reg))
+            {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove a type application at an address.
+    pub fn clear_type(&mut self, va: Va) -> Result<()> {
+        if let Some(db) = &self.session {
+            db.delete_type_binding(va)?;
+        }
+        Ok(())
+    }
+
+    /// Every type applied to an address, in address order.
+    pub fn type_bindings(&self) -> Vec<(Va, String)> {
+        self.session
+            .as_ref()
+            .and_then(|db| db.load_type_bindings().ok())
+            .unwrap_or_default()
+    }
+
+    /// Lay a struct out over `base`, reading each field's current value from the binary.
+    ///
+    /// This is the structure "propagating" onto memory: the type's field map plus the bytes
+    /// actually there. A field whose bytes are not mapped reads as `None` rather than zero,
+    /// so overlaying a struct past the end of a section shows the truth.
+    pub fn layout_at(
+        &self,
+        base: Va,
+        type_name: &str,
+    ) -> Option<Vec<(FieldInstance, Option<u64>)>> {
+        let fields = self.types.layout(type_name, base.raw())?;
+        Some(
+            fields
+                .into_iter()
+                .map(|f| {
+                    let value = (f.size >= 1 && f.size <= 8)
+                        .then(|| self.read_scalar(Va::new(f.va), f.size))
+                        .flatten();
+                    (f, value)
+                })
+                .collect(),
+        )
+    }
+
+    /// Read a little-/big-endian scalar of `size` bytes (1..=8) from mapped memory.
+    fn read_scalar(&self, va: Va, size: u64) -> Option<u64> {
+        let len = usize::try_from(size).ok()?.min(8);
+        let bytes = self.image.read_slice(va, len).ok()?;
+        let slice = bytes.get(..len)?;
+        let mut buf = [0u8; 8];
+        match self.image.endian {
+            redbg_model::Endian::Little => {
+                buf.get_mut(..len)?.copy_from_slice(slice);
+                Some(u64::from_le_bytes(buf))
+            }
+            redbg_model::Endian::Big => {
+                buf.get_mut(8 - len..)?.copy_from_slice(slice);
+                Some(u64::from_be_bytes(buf))
+            }
+        }
+    }
+
     /// Why the session store is unavailable, if it is.
     pub fn session_warning(&self) -> Option<&str> {
         self.session_warning.as_deref()
@@ -693,10 +1054,10 @@ impl Document {
     /// function, and jumping to one should show the bytes rather than a disassembly of
     /// something that was never code.
     pub fn next_line(&self, va: Va) -> Option<Va> {
-        if self.is_code(va) {
-            if let Some(next) = self.index.next_start(va) {
-                return Some(next);
-            }
+        if self.is_code(va)
+            && let Some(next) = self.index.next_start(va)
+        {
+            return Some(next);
         }
         // Rows run from wherever the cursor is rather than from an alignment boundary.
         // Jumping to a string that starts mid-row should put that string at the start of a
@@ -707,10 +1068,10 @@ impl Document {
 
     /// The previous listing row before `va`.
     pub fn prev_line(&self, va: Va) -> Option<Va> {
-        if self.is_code(va) || self.index.is_start(va) {
-            if let Some(prev) = self.index.prev_start(va) {
-                return Some(prev);
-            }
+        if (self.is_code(va) || self.index.is_start(va))
+            && let Some(prev) = self.index.prev_start(va)
+        {
+            return Some(prev);
         }
         let prev = va.back(Self::DATA_ROW);
         (prev.raw() < va.raw() && self.image.is_mapped(prev)).then_some(prev)
@@ -926,6 +1287,85 @@ impl Document {
         &self.image
     }
 
+    /// The binary's content hash, the same identity the session store is keyed by.
+    ///
+    /// Recomputed rather than stored: it is asked for once, when a manifest is written, and
+    /// keeping a copy on every open to save that would trade memory for a cost nobody pays.
+    pub fn identity(&self) -> String {
+        content_hash(&self.image)
+    }
+
+    /// Language-runtime metadata: Objective-C classes, Swift types, Go build info, and which
+    /// languages the binary was built from. Read on demand — it is a research query, not
+    /// something every open needs.
+    /// Language-runtime metadata, with the parts that need the reference graph filled in.
+    ///
+    /// The analysis pass reads what the binary states about itself and stops there. Two
+    /// things it finds are only useful once something knows who points at what: a Rust panic
+    /// location names a file but not the function that would panic, and a goroutine's body
+    /// is named nowhere at all — it is an argument to `runtime.newproc`.
+    pub fn runtime(&self) -> redbg_analysis::runtime::RuntimeReport {
+        let mut report = redbg_analysis::runtime::analyze(&self.image);
+        redbg_analysis::rustlang::attribute(&mut report.rust.panics, |va| {
+            self.analysis
+                .xrefs
+                .to(va)
+                .find_map(|x| self.function_at(x.addr).map(|f| f.name.clone()))
+        });
+        report.go_goroutines = self.goroutines();
+        report
+    }
+
+    /// Goroutine bodies: what each `go` statement actually starts.
+    ///
+    /// `go f()` compiles to a call to `runtime.newproc` with the address of a function value
+    /// in a register, so the body is one dereference away from the pointer the call site
+    /// takes — and invisible to the call graph without it, because nothing ever calls `f`.
+    fn goroutines(&self) -> Vec<redbg_analysis::golang::Goroutine> {
+        /// How far back from the call the funcval is loaded. Go emits the load immediately
+        /// before the call; a few instructions of slack covers the cases where it does not.
+        const LOOKBACK: u64 = 64;
+
+        let Some(newproc) = self
+            .analysis
+            .functions
+            .iter()
+            .find(|f| f.name == "runtime.newproc")
+        else {
+            return Vec::new();
+        };
+        let mut out: Vec<redbg_analysis::golang::Goroutine> = Vec::new();
+        for call in self.analysis.xrefs.to(newproc.va) {
+            if call.kind != redbg_model::RefKind::Call {
+                continue;
+            }
+            let from = Va::new(call.addr.raw().saturating_sub(LOOKBACK));
+            let body = self
+                .analysis
+                .xrefs
+                .from_range(from, call.addr)
+                .filter(|(_, x)| x.kind == redbg_model::RefKind::Pointer)
+                // The reference is to a function value, whose first word is the code the
+                // goroutine runs. Requiring an exact function start keeps a stray pointer
+                // into the middle of one from being reported as a goroutine.
+                .filter_map(|(_, x)| self.image.resolve_pointer(x.addr))
+                .filter_map(|entry| {
+                    self.function_at(Va::new(entry))
+                        .filter(|f| f.va.raw() == entry)
+                })
+                .last();
+            if let Some(f) = body {
+                out.push(redbg_analysis::golang::Goroutine {
+                    site: call.addr,
+                    function: f.name.clone(),
+                });
+            }
+        }
+        out.sort_by_key(|g| g.site.raw());
+        out.dedup_by(|a, b| a.function == b.function && a.site == b.site);
+        out
+    }
+
     pub fn index(&self) -> &CodeIndex {
         &self.index
     }
@@ -936,6 +1376,17 @@ impl Document {
 
     pub fn sections(&self) -> &[Section] {
         &self.image.sections
+    }
+
+    /// What the loader actually maps, which is not the same list as the sections: the file
+    /// headers are a segment nothing declares a section for.
+    pub fn segments(&self) -> &[redbg_model::Segment] {
+        &self.image.segments
+    }
+
+    /// The file's own headers, decoded, and what a signature scan found in it.
+    pub fn headers(&self) -> &[redbg_model::HeaderGroup] {
+        &self.image.headers
     }
 
     pub fn symbols(&self) -> &[Symbol] {
@@ -1066,13 +1517,82 @@ impl Document {
         from: Va,
         limit: usize,
     ) -> Result<SearchResults> {
+        self.search_watched(query, from, limit, &Monitor::new())
+    }
+
+    /// Run a query that can be abandoned part-way.
+    ///
+    /// A scan over a large image takes seconds, and the answer to "this is taking too long"
+    /// has to be a key rather than a wait. A cancelled search reports the matches it did
+    /// find and says it was cancelled: those matches are real, and throwing them away would
+    /// waste the wait the user already paid for. It is a different answer from a search that
+    /// ran out of budget, and [`SearchResults`] keeps them apart.
+    pub fn search_watched(
+        &mut self,
+        query: &crate::Query,
+        from: Va,
+        limit: usize,
+        monitor: &Monitor,
+    ) -> Result<SearchResults> {
         match query.scope {
             crate::Scope::Symbols => Ok(self.search_names(query, limit)),
             crate::Scope::Strings => Ok(self.search_strings(query, limit)),
             crate::Scope::Bytes => self.search_bytes(query, limit),
             crate::Scope::Call => self.search_calls(query, limit),
-            crate::Scope::Insn | crate::Scope::Here => Ok(self.search_code(query, from, limit)),
+            crate::Scope::Pseudo => self.search_pseudocode(query, limit),
+            crate::Scope::Insn | crate::Scope::Here | crate::Scope::Imm | crate::Scope::Reg => {
+                Ok(self.search_code(query, from, limit, monitor))
+            }
         }
+    }
+
+    /// Decompiled C, from whatever this session has already cached.
+    ///
+    /// Nothing is decompiled to answer a search: a whole-binary Ghidra run takes minutes,
+    /// and starting one because someone typed `pseudo:` would be a surprise measured in
+    /// coffee breaks. An empty cache is reported as an empty cache rather than as no
+    /// matches, because those are different answers (Law 9).
+    fn search_pseudocode(&self, query: &crate::Query, limit: usize) -> Result<SearchResults> {
+        let Some(db) = self.session.as_ref() else {
+            return Err(redbg_model::RedbgError::new(
+                redbg_model::ErrorCode::Session,
+                "this document has no session, so there is no pseudocode cache",
+            ));
+        };
+        let cached = db.load_all_pseudocode()?;
+        if cached.is_empty() {
+            return Err(redbg_model::RedbgError::new(
+                redbg_model::ErrorCode::NotFound,
+                "no pseudocode is cached for this binary",
+            )
+            .with_hint("run `redbg decompile` first, or press `p` in the TUI"));
+        }
+
+        let mut hits = Vec::new();
+        for (provider, code) in &cached {
+            for (n, line) in code.code.lines().enumerate() {
+                if !query.matches(line) {
+                    continue;
+                }
+                hits.push(Hit {
+                    va: Va(code.va),
+                    text: format!("{}:{}  {}", code.name, n + 1, line.trim()),
+                });
+                if hits.len() >= limit {
+                    return Ok(SearchResults {
+                        hits,
+                        truncated: true,
+                        cancelled: false,
+                    });
+                }
+            }
+            let _ = provider;
+        }
+        Ok(SearchResults {
+            hits,
+            truncated: false,
+            cancelled: false,
+        })
     }
 
     /// Symbols, functions, and the names the user has given — everything the listing would
@@ -1107,9 +1627,24 @@ impl Document {
         }
         hits.sort_by_key(|h| (h.va.raw(), h.text.clone()));
         hits.dedup_by(|a, b| a.va == b.va && a.text == b.text);
+        // A fuzzy query matches loosely on purpose, so the order is the answer: the best
+        // match has to be first or the looseness is just noise. Everything else keeps
+        // address order, which is what someone reading a listing expects.
+        if matches!(query.matcher, crate::Matcher::Fuzzy(_)) {
+            hits.sort_by_key(|h| {
+                (
+                    std::cmp::Reverse(query.matcher.score(&h.text).unwrap_or(i32::MIN)),
+                    h.va.raw(),
+                )
+            });
+        }
         let truncated = hits.len() > limit;
         hits.truncate(limit);
-        SearchResults { hits, truncated }
+        SearchResults {
+            hits,
+            truncated,
+            cancelled: false,
+        }
     }
 
     fn search_strings(&self, query: &crate::Query, limit: usize) -> SearchResults {
@@ -1128,7 +1663,11 @@ impl Document {
                 text: text.to_string(),
             });
         }
-        SearchResults { hits, truncated }
+        SearchResults {
+            hits,
+            truncated,
+            cancelled: false,
+        }
     }
 
     /// A byte pattern over every region that has bytes behind it.
@@ -1167,7 +1706,11 @@ impl Document {
                 });
             }
         }
-        Ok(SearchResults { hits, truncated })
+        Ok(SearchResults {
+            hits,
+            truncated,
+            cancelled: false,
+        })
     }
 
     /// Call sites of a target, straight out of the reference graph.
@@ -1193,15 +1736,32 @@ impl Document {
             })
             .collect();
         let truncated = hits.len() >= limit;
-        Ok(SearchResults { hits, truncated })
+        Ok(SearchResults {
+            hits,
+            truncated,
+            cancelled: false,
+        })
     }
 
     /// Rendered disassembly, streamed.
     ///
-    /// `insn:` tests the mnemonic alone; an unscoped query tests the whole rendered line
-    /// plus whatever header or comment sits on it, which is what a person means by
-    /// searching what they can see.
-    fn search_code(&mut self, query: &crate::Query, from: Va, limit: usize) -> SearchResults {
+    /// Four scopes share this walk, because all four need the same thing — every
+    /// instruction, decoded once, in listing order — and differ only in what they test:
+    ///
+    /// - `insn:` the mnemonic alone.
+    /// - `imm:` the operands' numeric literals, compared as numbers so `0x10` finds `#16`.
+    /// - `reg:` the registers the instruction reads or writes, which needs the decoder's
+    ///   operand detail rather than the text: `str x0, [x1]` uses `x1` without an `x1` the
+    ///   user could have matched on, and `w0` and `x0` are the same register.
+    /// - unscoped: the whole rendered line plus whatever header or comment sits on it,
+    ///   which is what a person means by searching what they can see.
+    fn search_code(
+        &mut self,
+        query: &crate::Query,
+        from: Va,
+        limit: usize,
+        monitor: &Monitor,
+    ) -> SearchResults {
         let mnemonic_only = query.scope == crate::Scope::Insn;
         // Wrapping means starting at `from` and coming back round, so a search begun in the
         // middle of a binary still reports what is above the cursor — last, where it belongs.
@@ -1216,12 +1776,20 @@ impl Document {
         let mut hits = Vec::new();
         let mut seen = 0usize;
         let mut truncated = false;
+        let mut cancelled = false;
         let mut line = String::new();
         'scan: for (pass, begin) in order.iter().enumerate() {
             let mut va = *begin;
             loop {
                 if seen >= Self::SEARCH_BUDGET {
                     truncated = true;
+                    break 'scan;
+                }
+                // Checked every few thousand instructions rather than every one: the load
+                // is cheap but not free, and a scan that stops within a millisecond of the
+                // key is as responsive as one that stops instantly.
+                if seen.is_multiple_of(Self::CANCEL_CHECK) && monitor.is_cancelled() {
+                    cancelled = true;
                     break 'scan;
                 }
                 // The second pass only needs to reach where the first one started.
@@ -1235,6 +1803,11 @@ impl Document {
                 let Some(insn) = insns.first() else { break };
                 let matched = if mnemonic_only {
                     query.matches(&insn.mnemonic)
+                } else if query.scope == crate::Scope::Imm {
+                    query.matches(&insn.operands)
+                } else if query.scope == crate::Scope::Reg {
+                    self.registers_at(insn.va)
+                        .is_some_and(|u| u.reads.iter().chain(&u.writes).any(|r| query.matches(r)))
                 } else {
                     // Everything the listing puts on this row, and nothing it does not:
                     // the header above it, the instruction, the names shown inline in
@@ -1289,7 +1862,11 @@ impl Document {
                 va = next;
             }
         }
-        SearchResults { hits, truncated }
+        SearchResults {
+            hits,
+            truncated,
+            cancelled,
+        }
     }
 
     /// How the user asked for operand `index` of the instruction at `va` to be read.
@@ -1604,12 +2181,25 @@ fn open_session(image: &LoadedImage) -> SessionParts {
     }
 }
 
+/// Above this, identify by head, tail and length instead: hashing a multi-gigabyte
+/// firmware image before the first frame would be a visible stall.
+const HASH_FULL_LIMIT: usize = 64 << 20;
+
+/// How a binary's identity hash was derived, recorded so a manifest is reproducible: a
+/// head/tail hash and a full hash of the same file are different strings, and a reader has
+/// to know which scheme produced the one they hold.
+pub const fn hash_scheme(byte_len: usize) -> &'static str {
+    if byte_len <= HASH_FULL_LIMIT {
+        "blake3-full"
+    } else {
+        "blake3-head-tail-64MiB"
+    }
+}
+
 /// Identity for the session store: the file's contents, so moving or renaming it keeps the
 /// user's work attached.
 fn content_hash(image: &LoadedImage) -> String {
-    /// Above this, identify by head, tail and length instead: hashing a multi-gigabyte
-    /// firmware image before the first frame would be a visible stall.
-    const FULL_LIMIT: usize = 64 << 20;
+    const FULL_LIMIT: usize = HASH_FULL_LIMIT;
 
     let bytes = image.file_bytes();
     let mut hasher = blake3::Hasher::new();
@@ -1660,6 +2250,46 @@ mod tests {
         isolate_session_store();
         let path = fixture(name)?;
         Some(Document::open(path, &LoadOptions::default()).unwrap())
+    }
+
+    /// Cancelling must fail the analysis rather than hand back a partial index: a listing
+    /// built on half a sweep is silently wrong about where instructions start.
+    #[test]
+    fn a_cancelled_analysis_fails_rather_than_returning_half_an_index() {
+        let Some(path) = fixture("macho-arm64") else {
+            return;
+        };
+        let Ok(image) = LoadedImage::open(path, &LoadOptions::default()) else {
+            return;
+        };
+        let monitor = Monitor::new();
+        monitor.cancel();
+        let code = analyse(&image, &monitor).err().map(|e| e.code());
+        assert_eq!(code, Some(redbg_model::ErrorCode::Cancelled));
+    }
+
+    /// Warm opens do no analysis, so a watcher must see finished tiers rather than a bar
+    /// that never moves.
+    #[test]
+    fn a_warm_open_reports_every_tier_finished() {
+        isolate_session_store();
+        let Some(path) = fixture("macho-arm64") else {
+            return;
+        };
+        let opts = LoadOptions::default();
+        // The first open writes the snapshot; the second reads it.
+        let _ = Document::open(&path, &opts);
+        let monitor = Monitor::new();
+        let Ok(_doc) = Document::open_watched(&path, &opts, &monitor) else {
+            return;
+        };
+        for tier in redbg_analysis::Tier::ALL {
+            assert_eq!(
+                monitor.state(tier),
+                redbg_analysis::TierState::Done,
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]
@@ -1846,6 +2476,77 @@ mod tests {
             "including the function's own first line: {:x?}",
             found.hits.iter().map(|h| h.va.raw()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_register_search_reads_the_operands_the_decoder_knows_about() {
+        let Some(mut doc) = open("macho-arm64") else {
+            return;
+        };
+        let start = doc.start_address().unwrap();
+        let Some(reg) = doc
+            .registers_at(start)
+            .and_then(|u| u.reads.first().or_else(|| u.writes.first()).cloned())
+        else {
+            return;
+        };
+        let hits = doc
+            .search(
+                &crate::Query::parse(&format!("reg:{reg}")).unwrap(),
+                start,
+                8,
+            )
+            .unwrap();
+        assert!(!hits.hits.is_empty(), "{reg} is used at the entry point");
+    }
+
+    /// A search over a large image runs for seconds; stopping it must give back what it
+    /// found and say it was stopped, which is a different answer from running out of budget.
+    #[test]
+    fn a_cancelled_search_says_it_was_cancelled() {
+        let Some(mut doc) = open("macho-arm64") else {
+            return;
+        };
+        let start = doc.start_address().unwrap();
+        let monitor = Monitor::new();
+        monitor.cancel();
+        let found = doc
+            .search_watched(
+                &crate::Query::parse("insn:ret").unwrap(),
+                start,
+                64,
+                &monitor,
+            )
+            .unwrap();
+        assert!(found.cancelled);
+        assert!(
+            !found.truncated,
+            "cancelled is not the same as out of budget"
+        );
+    }
+
+    /// `pseudo:` reads the cache and never fills it: an empty cache is an empty cache, not
+    /// an absence of matches, and not a reason to start a decompiler run nobody asked for.
+    #[test]
+    fn searching_pseudocode_with_an_empty_cache_says_so() {
+        isolate_session_store();
+        let Some(path) = fixture("macho-arm64") else {
+            return;
+        };
+        let Ok(mut doc) = Document::open(path, &LoadOptions::default()) else {
+            return;
+        };
+        let start = doc.start_address().unwrap();
+        let query = crate::Query::parse("pseudo:return").unwrap();
+        // A session that has decompiled before is a legitimate state, and then the search
+        // simply runs; only the failure has to be informative.
+        if let Err(e) = doc.search(&query, start, 8) {
+            assert!(
+                e.message().contains("pseudocode"),
+                "unhelpful: {}",
+                e.message()
+            );
+        }
     }
 
     #[test]

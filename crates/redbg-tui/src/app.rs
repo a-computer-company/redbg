@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use redbg_engine::{Carving, Decompilations, Origin, Workspace};
 use redbg_model::Va;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::listing::Listing;
@@ -57,11 +58,32 @@ pub struct Prompt {
     pub subject: Option<Va>,
 }
 
+/// Everything on screen that belongs to a binary rather than to the window.
+///
+/// Parked per tab and swapped whole. Sharing any of it is what let `Esc` walk back to an
+/// address in a file that is not on screen, and put one binary's pseudocode in another's
+/// panel: each of these fields is only meaningful next to the document it was built from.
+#[derive(Debug, Default)]
+struct DocumentView {
+    listing: Listing,
+    panel: Panel,
+    history: Vec<Va>,
+    forward: Vec<Va>,
+    decomp: Decompilations,
+    carving: Carving,
+    last_find: String,
+}
+
+/// Five independent on/off switches is exactly what these are; packing them into flags
+/// would obscure every call site for no gain.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub struct App {
     workspace: Workspace,
-    /// Listing state per document, so switching tabs resumes where you left off.
-    views: Vec<Listing>,
+    /// Per-document state, parked while another document is on screen. `None` for a tab
+    /// that has not been shown yet, which is what says its pseudocode cache still has to
+    /// be read.
+    views: Vec<Option<DocumentView>>,
     theme: Theme,
     listing: Listing,
     panel: Panel,
@@ -80,7 +102,13 @@ pub struct App {
     decomp: Decompilations,
     carving: Carving,
     settings: Settings,
+    /// The loaded configuration. `settings` is the part the dialog edits for this session;
+    /// this is the whole of it, including the tool installations `redbg setup` recorded.
+    config: redbg_engine::Config,
     settings_dialog: Option<SettingsDialog>,
+    palette: Option<crate::palette::CommandPalette>,
+    /// The result of a command run from the palette, and how far it is scrolled.
+    output: Option<(String, Vec<String>, u16)>,
     /// What binwalk found, when the dialog showing it is open.
     carve_dialog: Option<crate::carve::CarveDialog>,
     /// The instruction being edited, when one is.
@@ -99,19 +127,40 @@ pub struct App {
     session_size_at: Option<Instant>,
     tools: Vec<ToolRow>,
     quit: bool,
+    /// Set when the last document was closed rather than the program quit, so the caller
+    /// knows to show the picker again instead of leaving.
+    closed_last: bool,
+    /// Set by File ▸ Open. The picker needs the terminal, which the event loop owns, so
+    /// the menu raises a request here and the loop answers it.
+    open_request: bool,
     dirty: bool,
+}
+
+/// Why the interface stopped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exit {
+    /// The user quit. Leave.
+    Quit,
+    /// The user closed the last binary. Ask them for another.
+    ClosedLast,
 }
 
 impl App {
     pub fn new(workspace: Workspace) -> Self {
-        let start = workspace.active().start_address().unwrap_or(Va::ZERO);
+        // Where this binary was last left, or its entry point the first time.
+        let start = workspace
+            .active()
+            .last_cursor()
+            .or_else(|| workspace.active().start_address())
+            .unwrap_or(Va::ZERO);
         let cursor = workspace.active().snap(start);
         Self {
             listing: Listing::new(cursor),
-            views: vec![Listing::new(cursor)],
+            views: vec![None],
             workspace,
             panel: Panel::new(),
             last_find: String::new(),
+            config: redbg_engine::Config::default(),
             theme: Theme::dark(),
             focus: Focus::Listing,
             prompt: None,
@@ -125,6 +174,8 @@ impl App {
             carving: Carving::default(),
             settings: Settings::default(),
             settings_dialog: None,
+            palette: None,
+            output: None,
             carve_dialog: None,
             patch_dialog: None,
             assembler: redbg_engine::Assembler::discover(),
@@ -133,6 +184,8 @@ impl App {
             session_size_at: None,
             tools: survey_tools(),
             quit: false,
+            closed_last: false,
+            open_request: false,
             dirty: true,
         }
     }
@@ -173,25 +226,112 @@ impl App {
         self.dirty = true;
     }
 
-    /// Switch to another open document, remembering where we were in this one.
+    /// Put away what the session does not already hold.
+    ///
+    /// Marks, comments and types are written the moment they are made, so the only thing a
+    /// save has to do is remember where the cursor was left — which is what makes reopening
+    /// a binary land where you stopped rather than at its entry point.
+    fn save_session(&self) {
+        self.workspace.active().remember_cursor(self.listing.cursor);
+    }
+
+    /// Close the active binary, saving its session first.
+    ///
+    /// The last one cannot simply be closed — there would be nothing to render — so it ends
+    /// the interface with [`Exit::ClosedLast`] and the caller shows the picker again.
+    fn close_document(&mut self) {
+        self.save_session();
+        let index = self.workspace.active_index();
+        if self.workspace.len() <= 1 {
+            self.closed_last = true;
+            self.quit = true;
+            return;
+        }
+        // Dropped rather than parked: the tab is going away, and its parked view would
+        // otherwise be adopted by whichever document slides into its index.
+        if index < self.views.len() {
+            self.views.remove(index);
+        }
+        self.workspace.close(index);
+        self.adopt_document();
+    }
+
+    /// Switch to another open document, parking this one's state and taking up that one's.
     fn switch_document(&mut self, index: usize) {
         if index >= self.workspace.len() || index == self.workspace.active_index() {
             return;
         }
-        if let Some(slot) = self.views.get_mut(self.workspace.active_index()) {
-            *slot = self.listing;
-        }
+        self.park_view();
         self.workspace.switch(index);
-        self.listing = self.views.get(index).copied().unwrap_or_else(|| {
-            let start = self.workspace.active().start_address().unwrap_or(Va::ZERO);
-            Listing::new(self.workspace.active().snap(start))
-        });
-        // Analysis and decompilation belong to a document, not to the window.
-        self.decomp = Decompilations::default();
-        self.carving = Carving::default();
-        self.load_cached_pseudocode();
+        self.adopt_document();
+    }
+
+    /// Put the active document's state aside before another takes the screen.
+    fn park_view(&mut self) {
+        let index = self.workspace.active_index();
+        if self.views.len() <= index {
+            self.views.resize_with(index + 1, || None);
+        }
+        let parked = DocumentView {
+            listing: self.listing,
+            panel: std::mem::take(&mut self.panel),
+            history: std::mem::take(&mut self.history),
+            forward: std::mem::take(&mut self.forward),
+            decomp: std::mem::take(&mut self.decomp),
+            carving: std::mem::take(&mut self.carving),
+            last_find: std::mem::take(&mut self.last_find),
+        };
+        if let Some(slot) = self.views.get_mut(index) {
+            *slot = Some(parked);
+        }
+    }
+
+    /// Take up whichever document is now active, from where it was left or from scratch.
+    fn adopt_document(&mut self) {
+        let index = self.workspace.active_index();
+        if self.views.len() <= index {
+            self.views.resize_with(index + 1, || None);
+        }
+        let parked = self.views.get_mut(index).and_then(Option::take);
+        let first_look = parked.is_none();
+        let view = parked.unwrap_or_default();
+        self.listing = view.listing;
+        self.panel = view.panel;
+        self.history = view.history;
+        self.forward = view.forward;
+        self.decomp = view.decomp;
+        self.carving = view.carving;
+        self.last_find = view.last_find;
+        if first_look {
+            // Where this binary was last left, or its entry point the first time.
+            let start = self
+                .workspace
+                .active()
+                .last_cursor()
+                .or_else(|| self.workspace.active().start_address())
+                .unwrap_or(Va::ZERO);
+            self.listing = Listing::new(self.workspace.active().snap(start));
+            self.load_cached_pseudocode();
+        }
         self.apply_settings();
         self.note(self.workspace.breadcrumb(), false);
+    }
+
+    /// Open a binary in a tab of its own, parking this one first.
+    ///
+    /// The parking has to happen before the workspace switches, or the state on screen is
+    /// written into the new document's slot and both tabs end up looking at one history.
+    fn open_in_tab(&mut self, path: &Path) {
+        let options = redbg_engine::LoadOptions::default();
+        self.park_view();
+        let result = self
+            .workspace
+            .add(path, &options, redbg_engine::Origin::File);
+        self.adopt_document();
+        match result {
+            Ok(_) => self.remember_recent(),
+            Err(e) => self.note(e.message().to_string(), true),
+        }
     }
 
     /// Scan the active document for embedded files, on a worker thread.
@@ -252,9 +392,6 @@ impl App {
                 .add(&path, &redbg_engine::LoadOptions::default(), origin)
                 .is_ok()
             {
-                self.views.push(Listing::new(
-                    self.workspace.active().start_address().unwrap_or(Va::ZERO),
-                ));
                 opened += 1;
             }
         }
@@ -277,6 +414,38 @@ impl App {
         self.listing.show_bytes = self.settings.show_bytes;
         self.listing.bytes_width = self.settings.bytes_width;
         self.listing.show_xrefs = self.settings.show_xrefs;
+        // The theme applies as the cursor moves over it in the picker, so the choice is made
+        // by looking at it rather than by reading its name.
+        self.theme = crate::theme::THEMES
+            .get(self.settings.theme)
+            .map_or_else(Theme::dark, |name| Theme::resolve(name));
+        // Capture is a terminal mode, not a drawing decision, so it is set here rather than
+        // read at each frame. Failing to set it is not worth interrupting the session for.
+        if crate::terminal::mouse_captured() != self.settings.mouse {
+            let _ = crate::terminal::set_mouse_capture(self.settings.mouse);
+        }
+    }
+
+    /// Write the chosen theme to the user's own config so every later session opens with it.
+    ///
+    /// On closing the dialog rather than on every keystroke: the choice is made by arrowing
+    /// through the list and looking at it, and each of those is not a decision worth a write.
+    /// Nothing is written when the theme did not change, so opening settings and closing it
+    /// again never creates a config file the user did not ask for.
+    fn persist_theme(&mut self) {
+        let Some(chosen) = crate::theme::THEMES.get(self.settings.theme).copied() else {
+            return;
+        };
+        if chosen == self.config.ui.theme {
+            return;
+        }
+        match redbg_engine::Config::set_user_value("ui", "theme", chosen) {
+            Ok(path) => {
+                self.config.ui.theme = chosen.to_string();
+                self.note(format!("theme {chosen} saved to {}", path.display()), false);
+            }
+            Err(e) => self.note(format!("could not save the theme: {}", e.message()), true),
+        }
     }
 
     fn menu_state(&self) -> MenuState<'_> {
@@ -291,7 +460,10 @@ impl App {
 
     fn run_action(&mut self, action: Action) {
         match action {
-            Action::Quit => self.quit = true,
+            Action::Quit => {
+                self.save_session();
+                self.quit = true;
+            }
             Action::Settings => self.settings_dialog = Some(SettingsDialog::new()),
             Action::Carve => self.carve(),
             Action::Help => self.help = true,
@@ -311,9 +483,13 @@ impl App {
                 self.panel.select(i);
                 self.focus = Focus::Panel;
             }
-            Action::Open => self.note("opening another binary is not wired up yet", false),
+            Action::Open => self.open_request = true,
             Action::OpenRecent(i) => self.open_recent(i),
-            Action::SaveSession => self.report_saved(),
+            Action::SaveSession => {
+                self.save_session();
+                self.report_saved();
+            }
+            Action::Close => self.close_document(),
             Action::About => self.note(
                 concat!(
                     "redbg ",
@@ -331,16 +507,31 @@ impl App {
     }
 
     /// Start a decompilation, and show the Pseudocode tab so progress is visible.
+    /// The provider the decompiler setting names, or why there is none.
+    ///
+    /// Every caller goes through this, so the pane, the cache key and the run can never
+    /// disagree about which tool is in play.
+    fn decompiler(&self) -> std::result::Result<&'static str, redbg_model::RedbgError> {
+        let setting = crate::settings::DECOMPILERS
+            .get(self.settings.decompiler)
+            .copied()
+            .unwrap_or_default();
+        redbg_engine::resolve_decompiler(setting)
+    }
+
     fn decompile(&mut self) {
         if self.decomp.is_running() {
             self.note("already decompiling", false);
             return;
         }
-        let name = crate::settings::DECOMPILERS
-            .get(self.settings.decompiler)
-            .copied()
-            .unwrap_or("ghidra");
-        match redbg_engine::provider_by_name(name) {
+        let name = match self.decompiler() {
+            Ok(name) => name,
+            Err(e) => {
+                self.note(e.message().to_string(), true);
+                return;
+            }
+        };
+        match redbg_engine::provider_for(name, &self.config.external) {
             Ok(provider) => {
                 let work = self.workspace.active().work_dir().join("decompiler");
                 // For a universal binary this is the selected slice, not the fat file: a
@@ -370,6 +561,79 @@ impl App {
         self.focus = Focus::Panel;
     }
 
+    /// Run a command chosen from the palette.
+    ///
+    /// The TUI performs the ones a keystroke can — showing a panel, decompiling, carving —
+    /// and for those that need arguments it cannot supply here, it names the `redbg` command
+    /// line instead. Nothing in the registry is a dead end: it either happens or it tells you
+    /// how to make it happen.
+    fn run_command(&mut self, id: &str) {
+        use crate::panel::Tab;
+        match id {
+            "functions" => self.show_tab(Tab::Functions),
+            "strings" => self.show_tab(Tab::Strings),
+            "bytes" => self.show_tab(Tab::Bytes),
+            "symbols" | "info" => self.show_tab(Tab::Image),
+            "decompile" => self.decompile_here(),
+            "carve" => self.carve(),
+            "extract" => self.extract(),
+            "search" => self.open_find(),
+            other => self.note(
+                format!("run from a shell: redbg {}", other.replace('_', " ")),
+                false,
+            ),
+        }
+    }
+
+    /// Whether the TUI performs this command itself rather than running it for its data.
+    ///
+    /// Showing a panel is a better answer than printing a list of functions into a viewer, so
+    /// those keep their direct action; everything else goes through the shared executor.
+    const fn performs_directly(id: &str) -> bool {
+        matches!(
+            id.as_bytes(),
+            b"functions"
+                | b"strings"
+                | b"bytes"
+                | b"symbols"
+                | b"decompile"
+                | b"carve"
+                | b"extract"
+                | b"search"
+        )
+    }
+
+    /// Run a registered command through the shared executor and show what it returned.
+    ///
+    /// This is what makes the palette general: it knows nothing about any particular command,
+    /// only that the registry declared it and the executor can run it.
+    fn run_registered(&mut self, id: &str, args: &redbg_engine::Args) {
+        if args.is_empty() && Self::performs_directly(id) {
+            self.run_command(id);
+            return;
+        }
+        match redbg_engine::execute(self.workspace.active_mut(), id, args) {
+            Ok(value) => {
+                let text =
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
+                // A one-line result is a status, not something worth a viewer.
+                if lines.len() <= 1 {
+                    self.note(text, false);
+                } else {
+                    self.output = Some((id.to_string(), lines, 0));
+                }
+            }
+            Err(e) => self.note(format!("{id}: {}", e.message()), true),
+        }
+    }
+
+    /// Focus the side panel on a tab, the palette's way of jumping to a view.
+    fn show_tab(&mut self, tab: crate::panel::Tab) {
+        self.panel.show(tab);
+        self.focus = Focus::Panel;
+    }
+
     /// Start decompiling straight away, if that is what the user asked for.
     ///
     /// Only when there is nothing cached: the whole reason this is worth having is that
@@ -388,10 +652,9 @@ impl App {
     /// Decompilation is deterministic for a fixed binary and tool version, so a second
     /// session should never pay for it again.
     fn load_cached_pseudocode(&mut self) {
-        let name = crate::settings::DECOMPILERS
-            .get(self.settings.decompiler)
-            .copied()
-            .unwrap_or("ghidra");
+        // No decompiler installed means nothing was ever cached under one. The binary still
+        // opens; it just opens without pseudocode.
+        let Ok(name) = self.decompiler() else { return };
         let version = redbg_engine::provider_version(name);
         let cached = self.workspace.active().cached_pseudocode(name, &version);
         if !cached.is_empty() {
@@ -418,10 +681,7 @@ impl App {
         if self.decomp.is_empty() {
             return;
         }
-        let name = crate::settings::DECOMPILERS
-            .get(self.settings.decompiler)
-            .copied()
-            .unwrap_or("ghidra");
+        let Ok(name) = self.decompiler() else { return };
         let version = redbg_engine::provider_version(name);
         let entries = self.decomp.entries();
         let count = entries.len();
@@ -634,18 +894,26 @@ impl App {
         let cursor = self.listing.cursor;
         let doc = self.workspace.active_mut();
         let from = doc.next_instruction(cursor).unwrap_or(cursor);
-        let found = doc
-            .search(&query, from, Self::FIND_LIMIT)
-            .map_err(|e| e.message().to_string())?;
+        let found = crate::loading::while_watching_for_escape(|monitor| {
+            doc.search_watched(&query, from, Self::FIND_LIMIT, monitor)
+        })
+        .map_err(|e| e.message().to_string())?;
         let Some(first) = found.hits.first().map(|h| h.va) else {
-            self.note(format!("no match for {text:?}"), true);
+            let why = if found.cancelled {
+                format!("search for {text:?} cancelled")
+            } else {
+                format!("no match for {text:?}")
+            };
+            self.note(why, true);
             return Ok(());
         };
         self.last_find = text.to_string();
         let more = found.hits.len().saturating_sub(1);
         self.goto(first, true);
         self.note(
-            if more == 0 {
+            if found.cancelled {
+                format!("{text}: {} found before you stopped it", found.hits.len())
+            } else if more == 0 {
                 format!("{text}: one match")
             } else if found.truncated {
                 format!("{text}: {more}+ more — Ctrl-G for the next")
@@ -766,17 +1034,7 @@ impl App {
         let Some(path) = self.recent.get(index).cloned() else {
             return;
         };
-        let options = redbg_engine::LoadOptions::default();
-        match self
-            .workspace
-            .add(&path, &options, redbg_engine::Origin::File)
-        {
-            Ok(index) => {
-                self.switch_document(index);
-                self.remember_recent();
-            }
-            Err(e) => self.note(e.message().to_string(), true),
-        }
+        self.open_in_tab(Path::new(&path));
     }
 
     /// How often to recount the session directory.
@@ -799,6 +1057,19 @@ impl App {
             self.session_size = next;
             self.dirty = true;
         }
+    }
+
+    /// Where the picker should start: beside the binary on screen, so "open the other one
+    /// in this directory" is two keys.
+    fn browse_root(&self) -> std::path::PathBuf {
+        self.workspace.active().image().path().parent().map_or_else(
+            || std::env::current_dir().unwrap_or_default(),
+            Path::to_path_buf,
+        )
+    }
+
+    fn recent_paths(&self) -> Vec<std::path::PathBuf> {
+        self.recent.iter().map(std::path::PathBuf::from).collect()
     }
 
     /// Put the open binaries at the top of the recent list, and read it back.
@@ -1018,8 +1289,85 @@ impl App {
     }
 }
 
-/// Run the TUI until the user quits.
-pub fn run(workspace: Workspace) -> Result<()> {
+/// Open a binary and run the TUI, showing analysis progress while it loads.
+///
+/// The terminal is entered before the open rather than after, which is what lets a cold
+/// analysis draw a progress screen and accept a cancel instead of leaving the user staring
+/// at a dead prompt for several seconds (PLAN.md §7.5).
+pub fn open_and_run(path: &std::path::Path, options: &redbg_engine::LoadOptions) -> Result<()> {
+    run(Some(path), options)
+}
+
+/// Start with no binary: show the picker, and come back to it whenever the last one is
+/// closed. This is what a bare `redbg` does.
+pub fn browse_and_run(options: &redbg_engine::LoadOptions) -> Result<()> {
+    run(None, options)
+}
+
+/// One terminal, however many binaries the session goes through.
+///
+/// The picker and the interface take turns: closing the last document returns here rather
+/// than to the shell, because "I am done with this binary" and "I am done with redbg" are
+/// different intentions and used to have the same key.
+fn run(path: Option<&std::path::Path>, options: &redbg_engine::LoadOptions) -> Result<()> {
+    first_run_setup()?;
+    let config = redbg_engine::Config::load().unwrap_or_default();
+    let theme = Theme::resolve(&config.ui.theme);
+    let mut guard = TerminalGuard::enter(config.ui.mouse)?;
+    let backend = CrosstermBackend::new(std::io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut next = path.map(std::path::Path::to_path_buf);
+    let mut problem: Option<String> = None;
+    let result = loop {
+        let chosen = if let Some(path) = next.take() {
+            path
+        } else {
+            let root = std::env::current_dir().unwrap_or_default();
+            let recent = recent_paths();
+            match crate::browser::run(&mut terminal, &theme, root, recent, problem.take()) {
+                Ok(Some(path)) => path,
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = terminal.clear();
+        match crate::loading::open(&mut terminal, &chosen, options, &theme)
+            .and_then(|workspace| start(&mut terminal, workspace))
+        {
+            Ok(Exit::Quit) => break Ok(()),
+            Ok(Exit::ClosedLast) => {}
+            // A binary named on the command line failing to open is an error to report;
+            // one picked from the browser is a reason to pick again, with the reason shown.
+            Err(e) if path.is_some() => break Err(e),
+            Err(e) => problem = Some(format!("{}: {e}", chosen.display())),
+        }
+        let _ = terminal.clear();
+    };
+    guard.leave();
+    result
+}
+
+/// The recent list, read fresh: another redbg may have added to it since this one started.
+fn recent_paths() -> Vec<std::path::PathBuf> {
+    redbg_engine::Store::discover()
+        .map(|store| store.recent(App::RECENT_KEPT))
+        .unwrap_or_default()
+}
+
+/// First launch. Nobody has chosen a decompiler, and redbg will not choose one for them
+/// (Law 9), so it asks once — before the listing appears, and never again.
+fn first_run_setup() -> Result<()> {
+    if !redbg_engine::Config::is_configured() {
+        crate::setup::run(redbg_engine::Config::load().unwrap_or_default())?;
+    }
+    Ok(())
+}
+
+fn start(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    workspace: Workspace,
+) -> Result<Exit> {
     let mut app = App::new(workspace);
     // The configuration file is where a preference goes to survive a restart; the dialog
     // edits it for this session only. A file that will not parse is reported rather than
@@ -1027,6 +1375,7 @@ pub fn run(workspace: Workspace) -> Result<()> {
     match redbg_engine::Config::load() {
         Ok(config) => {
             app.settings = crate::settings::Settings::from_config(&config);
+            app.config = config;
             app.apply_settings();
         }
         Err(e) => app.note(format!("config: {}", e.message()), true),
@@ -1034,20 +1383,25 @@ pub fn run(workspace: Workspace) -> Result<()> {
     app.load_cached_pseudocode();
     app.decompile_on_open();
     app.remember_recent();
-    let mut guard = TerminalGuard::enter(true)?;
-    let backend = CrosstermBackend::new(std::io::stdout());
-    let mut terminal = Terminal::new(backend)?;
-
-    let result = event_loop(&mut terminal, &mut app);
-    guard.leave();
-    result
+    event_loop(terminal, &mut app)
 }
 
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
-) -> Result<()> {
+) -> Result<Exit> {
     while !app.quit {
+        // File ▸ Open, answered here because the picker draws to the terminal this loop
+        // owns. It runs to completion and hands back a path or nothing.
+        if std::mem::take(&mut app.open_request) {
+            let root = app.browse_root();
+            let recent = app.recent_paths();
+            if let Some(path) = crate::browser::run(terminal, &app.theme, root, recent, None)? {
+                app.open_in_tab(&path);
+            }
+            terminal.clear()?;
+            app.dirty = true;
+        }
         if app.dirty {
             terminal.draw(|frame| draw(frame, app))?;
             app.dirty = false;
@@ -1086,26 +1440,90 @@ fn event_loop(
             app.dirty = true;
         }
     }
-    Ok(())
+    Ok(if app.closed_last {
+        Exit::ClosedLast
+    } else {
+        Exit::Quit
+    })
+}
+
+/// Route a key to whatever modal layer is on top, if any. Returns whether it was consumed.
+///
+/// The layers stack in a fixed order, and each swallows input while it is open; pulling the
+/// checks out of `on_key` keeps that function about the base keymap rather than the stack.
+fn route_modal(app: &mut App, key: KeyEvent) -> bool {
+    if app.output.is_some() {
+        output_key(app, key);
+    } else if app.palette.is_some() {
+        palette_key(app, key);
+    } else if app.settings_dialog.is_some() {
+        settings_key(app, key);
+    } else if app.carve_dialog.is_some() {
+        carve_key(app, key);
+    } else if app.patch_dialog.is_some() {
+        patch_key(app, key);
+    } else if app.menu.is_open() {
+        menu_key(app, key);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Keys about the window rather than about the binary in it: leaving, closing, and picking
+/// which of the open binaries is on screen. Returns whether the key was one of them.
+fn window_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
+    match key.code {
+        KeyCode::Char('q') => {
+            app.save_session();
+            app.quit = true;
+        }
+        // Ctrl-C stays quit. A terminal program that will not die on Ctrl-C is a terminal
+        // program you have to go and kill from somewhere else.
+        KeyCode::Char('c') if ctrl => {
+            app.save_session();
+            app.quit = true;
+        }
+        KeyCode::Char('w') if ctrl => app.close_document(),
+        // Ctrl and a number goes straight to that binary. Alt and a number does the same:
+        // a terminal only reports Ctrl on a digit when it speaks the keyboard protocol,
+        // and Alt reaches a program everywhere. Ctrl-N and Ctrl-P remain the walk.
+        KeyCode::Char(c @ '1'..='9') if ctrl || alt => {
+            let index = c as usize - '1' as usize;
+            if index < app.workspace.len() {
+                app.switch_document(index);
+            } else {
+                app.note(format!("only {} binaries open", app.workspace.len()), true);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Rewrite the page-scroll aliases before anything looks at the key.
+///
+/// Ctrl-V pages forward and Ctrl-Y pages back, the spelling Emacs and vi respectively have
+/// for the movement Page Down and Page Up already make. Done once, here, rather than added
+/// to each of the six lists that scroll: a second spelling that only some of them answer to
+/// is worse than not having it. The modifier is dropped along with the rewrite so nothing
+/// downstream sees a Page Down that claims Ctrl was held.
+pub(crate) fn page_alias(key: KeyEvent) -> KeyEvent {
+    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return key;
+    }
+    let code = match key.code {
+        KeyCode::Char('v') => KeyCode::PageDown,
+        KeyCode::Char('y') => KeyCode::PageUp,
+        _ => return key,
+    };
+    KeyEvent::new(code, key.modifiers.difference(KeyModifiers::CONTROL))
 }
 
 fn on_key(app: &mut App, key: KeyEvent) {
+    let key = page_alias(key);
     app.dirty = true;
-    // Modal layers consume input in the order they are stacked.
-    if app.settings_dialog.is_some() {
-        settings_key(app, key);
-        return;
-    }
-    if app.carve_dialog.is_some() {
-        carve_key(app, key);
-        return;
-    }
-    if app.patch_dialog.is_some() {
-        patch_key(app, key);
-        return;
-    }
-    if app.menu.is_open() {
-        menu_key(app, key);
+    if route_modal(app, key) {
         return;
     }
     // A prompt swallows input until it is dismissed.
@@ -1127,11 +1545,11 @@ fn on_key(app: &mut App, key: KeyEvent) {
     app.message = None;
 
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if window_key(app, key, ctrl, alt) {
+        return;
+    }
     match key.code {
-        KeyCode::Char('q') => app.quit = true,
-        // Ctrl-C stays quit. A terminal program that will not die on Ctrl-C is a terminal
-        // program you have to go and kill from somewhere else.
-        KeyCode::Char('c') if ctrl => app.quit = true,
         KeyCode::Char('b') if ctrl => app.carve(),
         KeyCode::Char('?') => app.help = true,
         KeyCode::F(n @ 1..=4) => app.menu.open_menu(usize::from(n) - 1),
@@ -1155,7 +1573,10 @@ fn on_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char(']') => app.panel.next_tab(),
         KeyCode::Char('[') => app.panel.prev_tab(),
         KeyCode::Char('f') if ctrl => app.open_find(),
-        KeyCode::Char('s') if ctrl => app.report_saved(),
+        KeyCode::Char('s') if ctrl => {
+            app.save_session();
+            app.report_saved();
+        }
         // Ctrl-G rather than `n`, which already renames. Cmd-F and Cmd-G never reach a
         // terminal program on macOS — the terminal itself takes them.
         KeyCode::Char('g') if ctrl => app.find_next(),
@@ -1185,6 +1606,7 @@ fn on_key(app: &mut App, key: KeyEvent) {
             let prev = (app.workspace.active_index() + count - 1) % count;
             app.switch_document(prev);
         }
+        KeyCode::Char(':') => app.palette = Some(crate::palette::CommandPalette::new()),
         KeyCode::Char('p') => app.decompile_here(),
         KeyCode::Char('E') => app.extract(),
         KeyCode::Char('b') => app.bookmark_here(),
@@ -1213,7 +1635,7 @@ fn on_enter(app: &mut App) {
         if let Some(va) = app.panel.selected_address(app.workspace.active(), cursor) {
             app.goto(va, true);
             app.focus = Focus::Listing;
-        } else if app.panel.tab().selects_rows() {
+        } else {
             // Silence here reads as a broken key. Say why there is nowhere to go.
             app.note("this row has no address to jump to", true);
         }
@@ -1287,8 +1709,17 @@ fn movement(app: &mut App, key: KeyEvent) {
             KeyCode::Up | KeyCode::Char('k') => app.panel_move(-1),
             KeyCode::PageDown => app.panel_move(page),
             KeyCode::PageUp => app.panel_move(-page),
-            // The same gesture as in the listing: right steps into this function's
-            // cross-references, left comes back to the code.
+            // On the Image tab the arrows belong to the row under the cursor: they move
+            // between the sub-lists from the strip itself, and open and close a collapsed
+            // group from inside one. Everywhere else they keep the listing's gesture —
+            // right steps into this function's cross-references, left comes back to the
+            // code.
+            KeyCode::Right if app.panel.tab() == Tab::Image => {
+                app.panel.arrow(1);
+            }
+            KeyCode::Left if app.panel.tab() == Tab::Image => {
+                app.panel.arrow(-1);
+            }
             KeyCode::Right => {
                 if app.panel.enter_xrefs() {
                     app.follow_pseudocode();
@@ -1467,6 +1898,12 @@ fn on_mouse(app: &mut App, m: event::MouseEvent) {
 
 fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let area = frame.area();
+    // Paint the theme's ground first, so the palette is what the reader sees rather than
+    // whatever their terminal happens to be set to.
+    frame.render_widget(
+        Block::default().style(Style::default().bg(app.theme.bg)),
+        area,
+    );
     if area.width < 60 || area.height < 10 {
         let msg = Paragraph::new("terminal too small").style(Style::default().fg(app.theme.warn));
         frame.render_widget(msg, area);
@@ -1540,8 +1977,19 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     // The menu bar draws last so its drop-down lands over the panes beneath it.
     app.menu
         .render(frame, menu_bar, &app.theme, app.menu_state());
+    draw_overlays(frame, area, app);
+}
+
+/// Every modal layer, painted over the panes in the order they stack.
+fn draw_overlays(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     if let Some(dialog) = &app.settings_dialog {
         dialog.render(frame, area, &app.theme, &app.settings, &app.tools);
+    }
+    if let Some(palette) = &app.palette {
+        palette.render(frame, &app.theme);
+    }
+    if let Some((title, lines, scroll)) = &app.output {
+        draw_output(frame, area, &app.theme, title, lines, *scroll);
     }
     if let Some(dialog) = &app.patch_dialog {
         let preview = app.preview_patch();
@@ -1644,7 +2092,7 @@ fn pad_to(mut bytes: Vec<u8>, room: usize, arch: redbg_model::Arch) -> Result<Ve
             ));
         }
     };
-    if short % nop.len() != 0 {
+    if !short.is_multiple_of(nop.len()) {
         return Err(format!(
             "{short} bytes short, which is not a whole number of nops"
         ));
@@ -1752,7 +2200,7 @@ fn draw_help(frame: &mut ratatui::Frame, theme: &Theme, area: Rect) {
             "\u{2190} \u{2192}",
             "leave / enter this line's cross-references",
         ),
-        ("PgUp PgDn", "move one screen"),
+        ("PgUp PgDn   Ctrl-Y Ctrl-V", "move one screen"),
         ("Home End", "first / last instruction"),
         ("g", "go to an address, symbol, section, or `entry`"),
         ("e", "go to the entry point"),
@@ -1795,6 +2243,8 @@ fn draw_help(frame: &mut ratatui::Frame, theme: &Theme, area: Rect) {
         ("1 \u{2013} 7   [ ]", "select a side tab"),
         ("\\", "show or hide the side panel"),
         ("Ctrl-N  Ctrl-P", "next / previous open binary"),
+        ("Ctrl-1 … Ctrl-9   Alt-1 …", "go to that open binary"),
+        ("Ctrl-W", "close this binary, saving its session"),
         ("F1 \u{2013} F4   F12", "menus; settings"),
         ("?", "this help"),
         ("q  Ctrl-C", "quit"),
@@ -1922,6 +2372,55 @@ fn carve_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+fn palette_key(app: &mut App, key: KeyEvent) {
+    let Some(palette) = app.palette.as_mut() else {
+        return;
+    };
+    match key.code {
+        // Esc backs out of argument collection first, and only then closes the palette.
+        KeyCode::Esc => {
+            if !palette.cancel_pending() {
+                app.palette = None;
+            }
+        }
+        KeyCode::Up if palette.pending().is_none() => palette.move_selection(-1),
+        KeyCode::Down if palette.pending().is_none() => palette.move_selection(1),
+        KeyCode::Backspace => palette.backspace(),
+        KeyCode::Enter => {
+            // Choosing a command starts collecting its arguments; each further Enter accepts
+            // one, and the last runs it.
+            if palette.pending().is_none() && palette.choose().is_none() {
+                return;
+            }
+            let finished = palette.accept().map(|(spec, args)| (spec.id, args));
+            if let Some((id, args)) = finished {
+                app.palette = None;
+                app.run_registered(id, &args);
+            }
+        }
+        KeyCode::Char(c) => palette.push(c),
+        _ => {}
+    }
+}
+
+/// Scrolling and dismissing the command-output viewer.
+fn output_key(app: &mut App, key: KeyEvent) {
+    let Some((_, lines, scroll)) = app.output.as_mut() else {
+        return;
+    };
+    let last = u16::try_from(lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.output = None,
+        KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll).saturating_add(1).min(last),
+        KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+        KeyCode::PageDown => *scroll = (*scroll).saturating_add(20).min(last),
+        KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
+        KeyCode::Home => *scroll = 0,
+        KeyCode::End => *scroll = last,
+        _ => {}
+    }
+}
+
 fn settings_key(app: &mut App, key: KeyEvent) {
     let tools = app.tools.clone();
     let Some(dialog) = app.settings_dialog.as_mut() else {
@@ -1931,6 +2430,7 @@ fn settings_key(app: &mut App, key: KeyEvent) {
         KeyCode::Esc | KeyCode::F(2) => {
             app.settings_dialog = None;
             app.apply_settings();
+            app.persist_theme();
         }
         KeyCode::Tab => dialog.next_tab(1),
         KeyCode::BackTab => dialog.next_tab(-1),
@@ -1948,6 +2448,53 @@ fn settings_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+/// The result of a palette command, scrollable, above everything else.
+fn draw_output(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    title: &str,
+    lines: &[String],
+    scroll: u16,
+) {
+    let width = area.width.saturating_sub(4).min(96);
+    let height = area.height.saturating_sub(4).min(30);
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {title} "))
+        .border_style(theme.border(true))
+        .style(Style::default().bg(theme.bg));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let [body, footer] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .areas(inner);
+
+    let shown: Vec<Line> = lines
+        .iter()
+        .skip(usize::from(scroll))
+        .take(usize::from(body.height))
+        .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(theme.status))))
+        .collect();
+    frame.render_widget(Paragraph::new(shown), body);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("  ↑↓ scroll   {} lines   Esc close", lines.len()),
+            Style::default().fg(theme.chrome),
+        ))),
+        footer,
+    );
+}
+
 /// The open-document strip.
 fn draw_document_tabs(frame: &mut ratatui::Frame, app: &App, area: Rect) {
     let t = &app.theme;
@@ -1962,7 +2509,14 @@ fn draw_document_tabs(frame: &mut ratatui::Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(t.chrome)
         };
-        spans.push(Span::styled(format!(" {} ", tab.title()), style));
+        // Numbered, because the number is the shortcut: Ctrl-3 is the third tab, and a
+        // tab bar that does not say so is a shortcut nobody finds.
+        let label = if i < 9 {
+            format!(" {}·{} ", i + 1, tab.title())
+        } else {
+            format!(" {} ", tab.title())
+        };
+        spans.push(Span::styled(label, style));
         spans.push(Span::styled("│", Style::default().fg(t.chrome)));
     }
     spans.push(Span::styled(
@@ -1970,4 +2524,133 @@ fn draw_document_tabs(frame: &mut ratatui::Frame, app: &App, area: Rect) {
         Style::default().fg(t.comment_auto),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{App, Va};
+    use crate::panel::Tab;
+    use redbg_engine::{LoadOptions, Origin, Workspace};
+
+    fn two_documents() -> Option<App> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let (first, second) = (dir.join("macho-x86_64"), dir.join("pe-x86_64.exe"));
+        if !first.exists() || !second.exists() {
+            return None;
+        }
+        let mut workspace = Workspace::open(&first, &LoadOptions::default()).ok()?;
+        workspace
+            .add(&second, &LoadOptions::default(), Origin::File)
+            .ok()?;
+        workspace.switch(0);
+        Some(App::new(workspace))
+    }
+
+    #[test]
+    fn each_document_keeps_its_own_history_and_panel() {
+        let Some(mut app) = two_documents() else {
+            return;
+        };
+        let here = app.listing.cursor;
+        app.goto(Va(here.raw() + 4), true);
+        app.panel.show(Tab::Marks);
+        assert_eq!(app.history.len(), 1);
+
+        app.switch_document(1);
+        assert!(
+            app.history.is_empty(),
+            "Esc in one binary must not walk back into another"
+        );
+        assert_eq!(app.panel.tab(), Tab::Pseudocode, "a fresh panel");
+
+        app.switch_document(0);
+        assert_eq!(app.history.len(), 1, "and both come back on return");
+        assert_eq!(app.panel.tab(), Tab::Marks);
+    }
+
+    #[test]
+    fn closing_one_of_two_leaves_the_other_on_screen() {
+        let Some(mut app) = two_documents() else {
+            return;
+        };
+        app.close_document();
+        assert_eq!(app.workspace.len(), 1);
+        assert!(!app.quit, "there is still a binary to look at");
+        assert!(!app.closed_last);
+    }
+
+    #[test]
+    fn closing_the_last_one_asks_for_another_rather_than_quitting() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let only = dir.join("macho-x86_64");
+        if !only.exists() {
+            return;
+        }
+        let workspace = Workspace::open(&only, &LoadOptions::default()).unwrap();
+        let mut app = App::new(workspace);
+        app.close_document();
+        assert!(app.quit, "the interface stops");
+        assert!(
+            app.closed_last,
+            "but the caller shows the picker, not the shell"
+        );
+    }
+
+    #[test]
+    fn a_closed_tab_does_not_hand_its_view_to_the_one_that_replaces_it() {
+        let Some(mut app) = two_documents() else {
+            return;
+        };
+        // Leave a mark on the first document's panel, then close it: the second must not
+        // inherit it along with the index.
+        app.panel.show(Tab::Marks);
+        app.close_document();
+        assert_eq!(app.panel.tab(), Tab::Pseudocode);
+    }
+
+    #[test]
+    fn ctrl_v_and_ctrl_y_are_the_page_keys() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert_eq!(super::page_alias(ctrl('v')).code, KeyCode::PageDown);
+        assert_eq!(super::page_alias(ctrl('y')).code, KeyCode::PageUp);
+        // The modifier goes with the rewrite, so a handler guarded on Ctrl does not also
+        // fire on what is now an ordinary Page Down.
+        assert_eq!(super::page_alias(ctrl('v')).modifiers, KeyModifiers::NONE);
+        // Everything else is left exactly as it arrived.
+        assert_eq!(super::page_alias(ctrl('b')).code, KeyCode::Char('b'));
+        let plain = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        assert_eq!(super::page_alias(plain).code, KeyCode::Char('v'));
+    }
+
+    #[test]
+    fn ctrl_and_alt_with_a_digit_both_choose_a_binary() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let Some(mut app) = two_documents() else {
+            return;
+        };
+        let key = |m| KeyEvent::new(KeyCode::Char('2'), m);
+        assert!(super::window_key(
+            &mut app,
+            key(KeyModifiers::CONTROL),
+            true,
+            false
+        ));
+        assert_eq!(app.workspace.active_index(), 1);
+        assert!(super::window_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
+            false,
+            true
+        ));
+        assert_eq!(app.workspace.active_index(), 0);
+        // A plain digit belongs to the side panel, not to the tabs.
+        assert!(!super::window_key(
+            &mut app,
+            key(KeyModifiers::NONE),
+            false,
+            false
+        ));
+    }
 }

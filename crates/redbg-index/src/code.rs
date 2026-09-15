@@ -139,7 +139,7 @@ impl Span {
         let mut word = self.words.get(w).copied()? & mask;
         loop {
             if word != 0 {
-                return Some((w as u64) * 64 + u64::from(63 - word.leading_zeros()));
+                return Some((w as u64) * 64 + u64::from(word.ilog2()));
             }
             if w == 0 {
                 return None;
@@ -413,6 +413,55 @@ impl CodeIndex {
         };
         self.select(target)
     }
+
+    /// Span storage as it sits in memory: `(base, bit count, words)` per span.
+    ///
+    /// Exposed so the on-disk snapshot can write the bitmap out verbatim (PLAN.md §7.3.3).
+    /// The rank tables are deliberately not exposed, because they are derived.
+    pub fn raw_spans(&self) -> impl Iterator<Item = (Va, u64, &[u64])> {
+        self.spans
+            .iter()
+            .map(|s| (s.base, s.bits, s.words.as_slice()))
+    }
+
+    /// Rebuild from [`CodeIndex::raw_spans`] output, recomputing the rank tables.
+    ///
+    /// Recomputing rather than storing them costs a popcount pass — microseconds, against
+    /// the seconds a re-sweep costs — and removes the possibility of a stored rank table
+    /// disagreeing with the bitmap it indexes.
+    ///
+    /// `None` when the spans are not a shape this type could have produced: a word count
+    /// that does not match the bit count, or spans out of order or overlapping. A snapshot
+    /// that fails this is discarded rather than trusted.
+    pub fn from_raw_spans(spans: Vec<(Va, u64, Vec<u64>)>) -> Option<Self> {
+        let mut built: Vec<Span> = Vec::with_capacity(spans.len());
+        let mut lowest = 0u64;
+        for (base, bits, words) in spans {
+            if bits == 0 || usize::try_from(bits.div_ceil(64)).ok()? != words.len() {
+                return None;
+            }
+            if base.raw() < lowest {
+                return None;
+            }
+            lowest = base.raw().checked_add(bits)?;
+            built.push(Span {
+                base,
+                bits,
+                words,
+                block_rank: Vec::new(),
+                ones: 0,
+                ones_before: 0,
+            });
+        }
+        let mut total = 0;
+        for span in &mut built {
+            total = span.finish(total);
+        }
+        Some(Self {
+            spans: built,
+            total,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -430,7 +479,7 @@ mod tests {
             self.starts.iter().copied().find(|s| *s > va)
         }
         fn prev(&self, va: u64) -> Option<u64> {
-            self.starts.iter().copied().filter(|s| *s < va).next_back()
+            self.starts.iter().copied().rfind(|s| *s < va)
         }
         fn rank(&self, va: u64) -> u64 {
             self.starts.iter().filter(|s| **s < va).count() as u64

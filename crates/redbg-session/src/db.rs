@@ -119,6 +119,18 @@ impl SessionDb {
                          description TEXT    NOT NULL,
                          confidence  INTEGER NOT NULL,
                          PRIMARY KEY (offset, tool_ver, name)
+                     );
+                     -- User-reconstructed types: one row per definition, the definition
+                     -- itself stored as JSON so the model can grow fields without a
+                     -- migration here. This is user work, not cache (Law 8).
+                     CREATE TABLE IF NOT EXISTS types (
+                         name TEXT PRIMARY KEY,
+                         def  TEXT NOT NULL
+                     );
+                     -- Where a type has been applied: an address, and the type laid over it.
+                     CREATE TABLE IF NOT EXISTS type_at (
+                         va   INTEGER PRIMARY KEY,
+                         type TEXT NOT NULL
                      );",
                 )
                 .map_err(|e| db_err("creating the schema", &e))?;
@@ -229,6 +241,90 @@ impl SessionDb {
                 rusqlite::params![to_signed(va), kind.as_str()],
             )
             .map_err(|e| db_err("deleting a mark", &e))?;
+        Ok(())
+    }
+
+    /// Every user-defined type, as a store ready to lay out and resolve.
+    ///
+    /// A row that will not deserialise is skipped rather than failing the load: it is from a
+    /// newer redbg or a hand-edited database, and the rest of the user's types are still
+    /// good (the same tolerance the mark loader shows).
+    pub fn load_types(&self) -> Result<redbg_model::TypeStore> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT def FROM types")
+            .map_err(|e| db_err("preparing the type query", &e))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| db_err("reading types", &e))?;
+        let mut store = redbg_model::TypeStore::new();
+        for row in rows.flatten() {
+            if let Ok(def) = serde_json::from_str::<redbg_model::TypeDef>(&row) {
+                store.insert(def);
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn save_type(&self, def: &redbg_model::TypeDef) -> Result<()> {
+        let json = serde_json::to_string(def).map_err(|e| {
+            db_err(
+                "serialising a type",
+                &rusqlite::Error::ToSqlConversionFailure(Box::new(e)),
+            )
+        })?;
+        self.conn
+            .execute(
+                "INSERT INTO types (name, def) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET def = ?2",
+                rusqlite::params![def.name(), json],
+            )
+            .map_err(|e| db_err("saving a type", &e))?;
+        Ok(())
+    }
+
+    pub fn delete_type(&self, name: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM types WHERE name = ?1", rusqlite::params![name])
+            .map_err(|e| db_err("deleting a type", &e))?;
+        Ok(())
+    }
+
+    /// The type applications: `(address, type name)` pairs, in address order.
+    pub fn load_type_bindings(&self) -> Result<Vec<(Va, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT va, type FROM type_at ORDER BY va")
+            .map_err(|e| db_err("preparing the type-binding query", &e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| db_err("reading type bindings", &e))?;
+        Ok(rows
+            .flatten()
+            .map(|(va, ty)| (from_signed(va), ty))
+            .collect())
+    }
+
+    pub fn set_type_binding(&self, va: Va, type_name: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO type_at (va, type) VALUES (?1, ?2)
+                 ON CONFLICT(va) DO UPDATE SET type = ?2",
+                rusqlite::params![to_signed(va), type_name],
+            )
+            .map_err(|e| db_err("applying a type", &e))?;
+        Ok(())
+    }
+
+    pub fn delete_type_binding(&self, va: Va) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM type_at WHERE va = ?1",
+                rusqlite::params![to_signed(va)],
+            )
+            .map_err(|e| db_err("removing a type application", &e))?;
         Ok(())
     }
 
@@ -621,6 +717,37 @@ impl SessionDb {
                     code: row.get(3)?,
                     linemap: row.get(4)?,
                 })
+            })
+            .map_err(|e| db_err("reading pseudocode", &e))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Every decompilation this session holds, whichever tool produced it, paired with the
+    /// provider's name.
+    ///
+    /// What `pseudo:` searches. Scoping it to one provider would mean a search that finds
+    /// nothing because the configured decompiler changed since the cache was filled, which
+    /// looks exactly like a search that found nothing because the text is not there.
+    pub fn load_all_pseudocode(&self) -> Result<Vec<(String, CachedCode)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT provider, va, size, name, code, linemap FROM pseudocode
+                 ORDER BY va",
+            )
+            .map_err(|e| db_err("preparing the pseudocode query", &e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    CachedCode {
+                        va: from_signed(row.get::<_, i64>(1)?).raw(),
+                        size: row.get::<_, i64>(2)?.unsigned_abs(),
+                        name: row.get(3)?,
+                        code: row.get(4)?,
+                        linemap: row.get(5)?,
+                    },
+                ))
             })
             .map_err(|e| db_err("reading pseudocode", &e))?;
         Ok(rows.flatten().collect())

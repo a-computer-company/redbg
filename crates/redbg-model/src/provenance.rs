@@ -18,6 +18,9 @@ pub enum Provenance {
     Export,
     Import,
     DebugInfo,
+    /// Read out of a language runtime's own metadata — Go's `pclntab`, which the runtime
+    /// needs for stack traces and `strip` therefore cannot remove.
+    Pclntab,
     /// Inferred by our own analysis.
     Heuristic,
     /// Reported by an external tool.
@@ -42,6 +45,9 @@ impl Provenance {
             Self::User => 100,
             Self::DebugInfo => 90,
             Self::Symbol => 80,
+            // Below the symbol table only because a binary that still has both is stating
+            // the same fact twice, and the symbol table is the one other tools agree on.
+            Self::Pclntab => 78,
             Self::Export | Self::Import => 70,
             Self::Ghidra | Self::BinaryNinja | Self::Ida => 60,
             Self::Radare2 => 50,
@@ -54,7 +60,12 @@ impl Provenance {
     pub const fn is_ground_truth(self) -> bool {
         matches!(
             self,
-            Self::Symbol | Self::Export | Self::Import | Self::DebugInfo | Self::User
+            Self::Symbol
+                | Self::Export
+                | Self::Import
+                | Self::DebugInfo
+                | Self::Pclntab
+                | Self::User
         )
     }
 
@@ -65,6 +76,7 @@ impl Provenance {
             Self::Export => "exp",
             Self::Import => "imp",
             Self::DebugInfo => "dbg",
+            Self::Pclntab => "pcln",
             Self::Heuristic => "heur",
             Self::Ghidra => "ghidra",
             Self::BinaryNinja => "binja",

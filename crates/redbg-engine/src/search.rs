@@ -25,6 +25,12 @@ pub enum Scope {
     Bytes,
     /// Instruction mnemonics.
     Insn,
+    /// Immediate operand values, compared numerically.
+    Imm,
+    /// Instructions that read or write a register.
+    Reg,
+    /// Decompiled C, from whatever is already cached.
+    Pseudo,
     /// Call sites of a target.
     Call,
 }
@@ -37,6 +43,9 @@ impl Scope {
             Self::Strings => "str:",
             Self::Bytes => "bytes:",
             Self::Insn => "insn:",
+            Self::Imm => "imm:",
+            Self::Reg => "reg:",
+            Self::Pseudo => "pseudo:",
             Self::Call => "call:",
         }
     }
@@ -50,6 +59,16 @@ pub enum Matcher {
     Regex(Box<regex::Regex>),
     /// A byte pattern; `None` is a wildcard byte.
     Bytes(Vec<Option<u8>>),
+    /// Characters in order but not adjacent: `gtsz` finds `get_size`.
+    ///
+    /// Written here rather than pulled in from a crate because every good fuzzy matcher on
+    /// crates.io is copyleft, and `deny.toml` allows permissive licences only. The scoring
+    /// below is the part that matters — a matcher that finds everything and ranks nothing is
+    /// no better than a substring search.
+    Fuzzy(String),
+    /// An immediate value, compared numerically rather than as text, so `0x10`, `16` and
+    /// `#16` are the same query.
+    Number(i128),
 }
 
 impl Matcher {
@@ -62,9 +81,129 @@ impl Matcher {
         match self {
             Self::Substring(needle) => text.to_lowercase().contains(needle),
             Self::Regex(re) => re.is_match(text),
+            Self::Fuzzy(needle) => fuzzy_score(needle, text).is_some(),
+            Self::Number(want) => numbers_in(text).contains(want),
             Self::Bytes(_) => false,
         }
     }
+
+    /// How well this matched, higher being better. `None` when it did not match.
+    ///
+    /// Only fuzzy queries rank; everything else either matched or did not, and inventing an
+    /// order for them would shuffle results for no reason the user could predict.
+    #[must_use]
+    pub fn score(&self, text: &str) -> Option<i32> {
+        match self {
+            Self::Fuzzy(needle) => fuzzy_score(needle, text),
+            other => other.matches(text).then_some(0),
+        }
+    }
+}
+
+/// Score `text` against a fuzzy `needle`, or `None` if the characters are not all there in
+/// order.
+///
+/// The scoring is the usual one for this kind of matcher, and each part of it earns its
+/// place: a match at the start of the text or just after a separator is what the user was
+/// most likely aiming at, consecutive matches beat scattered ones, and a long text with the
+/// same characters in it is a worse answer than a short one. Without those, `mem` ranks a
+/// hundred `__cxx_managed_epilogue_memoisation` symbols above `memcpy`.
+#[must_use]
+pub fn fuzzy_score(needle: &str, text: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let mut score = 0i32;
+    let mut at = 0usize;
+    let mut last: Option<usize> = None;
+
+    for want in needle.chars().flat_map(char::to_lowercase) {
+        let found = hay.iter().skip(at).position(|c| *c == want)? + at;
+        let boundary = found == 0
+            || hay
+                .get(found.wrapping_sub(1))
+                .is_some_and(|c| matches!(*c, '_' | '.' | ':' | '$' | '-' | ' '));
+        score += if last == Some(found.wrapping_sub(1)) {
+            8
+        } else if boundary {
+            6
+        } else {
+            1
+        };
+        last = Some(found);
+        at = found + 1;
+    }
+    // Prefer the tighter of two texts that both contain the query.
+    Some(score - i32::try_from(hay.len() / 4).unwrap_or(0))
+}
+
+/// Every integer literal in a line of operands, in whatever base it was written.
+///
+/// Scanned rather than split on separators, because the two things that must not be lost are
+/// exactly the ones a naive split destroys: the `-` in `[sp, #-8]` belongs to the number, and
+/// the `15` in `r15` does not exist. A run therefore has to begin where no identifier could
+/// be continuing, and carries any minus sign immediately before it.
+fn numbers_in(text: &str) -> Vec<i128> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(c) = bytes.get(i).copied() else {
+            break;
+        };
+        let starts_here = c.is_ascii_digit()
+            && i.checked_sub(1)
+                .and_then(|p| bytes.get(p))
+                .is_none_or(|p| !p.is_ascii_alphanumeric() && *p != b'_');
+        if !starts_here {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while bytes
+            .get(j)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'x' || *b == b'X')
+        {
+            j += 1;
+        }
+        // Walk back over `#` and spaces to find a sign the disassembler put in front.
+        let mut k = i;
+        while let Some(p) = k.checked_sub(1)
+            && bytes.get(p).is_some_and(|b| *b == b'#' || *b == b' ')
+        {
+            k = p;
+        }
+        let negative = k
+            .checked_sub(1)
+            .and_then(|p| bytes.get(p))
+            .is_some_and(|b| *b == b'-');
+        if let Some(v) = text.get(i..j).and_then(parse_literal) {
+            out.push(if negative { -v } else { v });
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
+/// One operand token as a number: `0x1f`, `31`, `-8`. Registers and mnemonics are not.
+fn parse_literal(token: &str) -> Option<i128> {
+    let token = token.trim().trim_start_matches('#');
+    let (token, sign) = token.strip_prefix('-').map_or((token, 1i128), |t| (t, -1));
+    if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        return i128::from_str_radix(hex, 16).ok().map(|v| v * sign);
+    }
+    // Bare decimal only. `x0` and `rax` are registers, and reading `0` out of them would
+    // make `imm:0` match most of the binary.
+    token
+        .chars()
+        .all(|c| c.is_ascii_digit())
+        .then(|| token.parse::<i128>().ok())
+        .flatten()
+        .map(|v| v * sign)
 }
 
 /// A parsed query: what to look for, and where.
@@ -82,12 +221,7 @@ pub struct Query {
 
 /// Scopes the syntax defines but redbg does not implement yet. Named here so the error can
 /// say what is missing rather than "bad query".
-const PLANNED: [(&str, &str); 4] = [
-    ("imm:", "immediate operands are not indexed yet"),
-    ("reg:", "register use is not indexed yet"),
-    ("pseudo:", "decompiled C is not searchable yet"),
-    ("xref:", "use `call:` for call sites"),
-];
+const PLANNED: [(&str, &str); 1] = [("xref:", "use `call:` for call sites")];
 
 impl Query {
     /// Parse the query syntax: an optional scope prefix, then an optional `re:` for regex.
@@ -108,7 +242,9 @@ impl Query {
                     ErrorCode::Unsupported,
                     format!("{prefix}{rest}: {why}"),
                 )
-                .with_hint("supported: sym: str: bytes: insn: call: re:"));
+                .with_hint(
+                    "supported: sym: str: bytes: insn: imm: reg: pseudo: call:, then re: or fuzzy:",
+                ));
             }
         }
 
@@ -117,6 +253,9 @@ impl Query {
             Scope::Strings,
             Scope::Bytes,
             Scope::Insn,
+            Scope::Imm,
+            Scope::Reg,
+            Scope::Pseudo,
             Scope::Call,
         ];
         let (scope, rest) = scopes
@@ -135,6 +274,16 @@ impl Query {
         // anything else is a literal.
         let matcher = if scope == Scope::Bytes {
             Matcher::Bytes(parse_bytes(rest)?)
+        } else if scope == Scope::Imm {
+            Matcher::Number(parse_literal(rest).ok_or_else(|| {
+                RedbgError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{rest:?} is not a number"),
+                )
+                .with_hint("imm: takes a value: `imm:0x1000`, `imm:42`, `imm:-8`")
+            })?)
+        } else if let Some(pattern) = rest.strip_prefix("fuzzy:") {
+            Matcher::Fuzzy(pattern.trim().to_string())
         } else if let Some(pattern) = rest.strip_prefix("re:") {
             let re = regex::RegexBuilder::new(pattern)
                 .case_insensitive(true)
@@ -182,12 +331,12 @@ fn parse_bytes(text: &str) -> Result<Vec<Option<u8>>> {
         .chars()
         .filter(|c| !c.is_whitespace() && *c != ',')
         .collect();
-    if cleaned.len() % 2 != 0 {
+    if !cleaned.len().is_multiple_of(2) {
         return Err(bad("an odd number of hex digits"));
     }
     let digits: Vec<char> = cleaned.chars().collect();
     let mut out = Vec::with_capacity(digits.len() / 2);
-    for pair in digits.chunks_exact(2) {
+    for pair in digits.as_chunks::<2>().0 {
         let (hi, lo) = (pair.first().copied(), pair.get(1).copied());
         let (Some(hi), Some(lo)) = (hi, lo) else {
             return Err(bad("truncated"));
@@ -226,6 +375,8 @@ pub struct SearchResults {
     /// The scan stopped on its budget rather than at the end of the data. Reported rather
     /// than hidden: "no more matches" and "I stopped looking" are different answers.
     pub truncated: bool,
+    /// The user stopped it. A third answer again, and the only one that is nobody's fault.
+    pub cancelled: bool,
 }
 
 /// Find every position where `pattern` occurs in `haystack`.
@@ -330,9 +481,9 @@ mod tests {
 
     #[test]
     fn planned_scopes_say_so_rather_than_searching_something_else() {
-        // Law 9. Silently treating `imm:0xdead` as a substring search would answer a
-        // question the user did not ask, and look like it worked.
-        let err = Query::parse("imm:0xdeadbeef").unwrap_err();
+        // Law 9. Silently treating an unimplemented prefix as a substring search would
+        // answer a question the user did not ask, and look like it worked.
+        let err = Query::parse("xref:0xdeadbeef").unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unsupported);
         assert!(err.hint().unwrap_or_default().contains("bytes:"));
     }
@@ -385,5 +536,72 @@ mod tests {
         let mut hits = Vec::new();
         find_bytes(&hay, &pattern, &mut hits, 4);
         assert_eq!(hits.len(), 4, "the cap is honoured");
+    }
+
+    #[test]
+    fn the_new_scopes_parse_and_the_planned_ones_still_explain_themselves() {
+        for (text, scope) in [
+            ("imm:0x1000", Scope::Imm),
+            ("reg:rdi", Scope::Reg),
+            ("pseudo:memcpy", Scope::Pseudo),
+        ] {
+            let q = Query::parse(text).unwrap_or_else(|e| panic!("{text}: {}", e.message()));
+            assert_eq!(q.scope, scope, "{text}");
+        }
+        // `xref:` is still syntax redbg does not implement, and must say which one does.
+        let err = Query::parse("xref:main").unwrap_err();
+        assert!(err.message().contains("call:"), "{}", err.message());
+    }
+
+    /// `imm:` compares numbers, not text, so the base the user typed is irrelevant.
+    #[test]
+    fn immediates_match_across_bases() {
+        let q = Query::parse("imm:4096").unwrap();
+        assert!(q.matches("w1, #0x1000"));
+        assert!(q.matches("esi, 0x1000"));
+        assert!(q.matches("eax, 4096"));
+        assert!(!q.matches("eax, 4097"));
+        // A register that happens to contain digits is not an immediate.
+        assert!(!Query::parse("imm:15").unwrap().matches("mov r15, r14"));
+        assert!(Query::parse("imm:-8").unwrap().matches("[sp, #-8]"));
+        assert!(
+            Query::parse("imm:-8")
+                .unwrap()
+                .matches("qword ptr [rbp - 8]")
+        );
+        assert!(
+            !Query::parse("imm:8")
+                .unwrap()
+                .matches("qword ptr [rbp - 8]")
+        );
+    }
+
+    #[test]
+    fn an_immediate_query_that_is_not_a_number_is_refused() {
+        let err = Query::parse("imm:main").unwrap_err();
+        assert!(err.message().contains("not a number"), "{}", err.message());
+    }
+
+    #[test]
+    fn fuzzy_matching_finds_characters_in_order() {
+        let q = Query::parse("sym:fuzzy:gtsz").unwrap();
+        assert!(q.matches("get_size"));
+        assert!(q.matches("GetSize"));
+        assert!(!q.matches("size_get"), "order matters");
+        assert!(!q.matches("gts"), "every character must be there");
+    }
+
+    /// Ranking is the whole point of a fuzzy match: a loose matcher that returns its hits in
+    /// arbitrary order is worse than a substring search, not better.
+    #[test]
+    fn fuzzy_ranking_prefers_the_tight_match_over_the_sprawling_one() {
+        let m = Matcher::Fuzzy("mem".into());
+        let close = m.score("memcpy").unwrap();
+        let far = m.score("__cxx_managed_epilogue_memoisation").unwrap();
+        assert!(close > far, "memcpy {close} should beat the long one {far}");
+        // A word boundary beats the same characters buried mid-token.
+        let boundary = Matcher::Fuzzy("gs".into()).score("get_size").unwrap();
+        let buried = Matcher::Fuzzy("gs".into()).score("agsxxxxx").unwrap();
+        assert!(boundary > buried, "{boundary} vs {buried}");
     }
 }

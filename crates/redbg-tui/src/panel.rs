@@ -23,11 +23,72 @@ pub enum Tab {
     /// tab on its own.
     Image,
     Marks,
-    Agent,
+}
+
+/// The Image tab holds several different lists; this is which one is showing.
+///
+/// Each answers a different question and has different columns, so they are sub-tabs
+/// rather than one scrolling wall — `←` and `→` move between them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ImageTab {
+    #[default]
+    Sections,
+    /// What the loader maps, which is not the section list: on PE the file headers are a
+    /// segment no section covers, which is why "where is the PE header" has no answer in
+    /// the sections view.
+    Segments,
+    Imports,
+    Exports,
+    /// Every header the format declares, whatever it declares, plus a whole-file scan for
+    /// magic bytes and whatever code signature the file carries.
+    Signature,
+}
+
+impl ImageTab {
+    pub const ALL: [Self; 5] = [
+        Self::Sections,
+        Self::Segments,
+        Self::Imports,
+        Self::Exports,
+        Self::Signature,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Sections => "Sections",
+            Self::Segments => "Segments",
+            Self::Imports => "Imports",
+            Self::Exports => "Exports",
+            Self::Signature => "Signature",
+        }
+    }
+
+    /// What the strip says when the full names do not fit the panel.
+    pub const fn short_title(self) -> &'static str {
+        match self {
+            Self::Sections => "Sec",
+            Self::Segments => "Seg",
+            Self::Imports => "Imp",
+            Self::Exports => "Exp",
+            Self::Signature => "Sig",
+        }
+    }
+
+    /// The next sub-tab in either direction, wrapping.
+    #[must_use]
+    pub fn step(self, delta: i64) -> Self {
+        let count = i64::try_from(Self::ALL.len()).unwrap_or(1);
+        let here = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        let next = (i64::try_from(here).unwrap_or(0) + delta).rem_euclid(count);
+        Self::ALL
+            .get(usize::try_from(next).unwrap_or(0))
+            .copied()
+            .unwrap_or(Self::Sections)
+    }
 }
 
 impl Tab {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 6;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Pseudocode,
@@ -36,7 +97,6 @@ impl Tab {
         Self::Bytes,
         Self::Image,
         Self::Marks,
-        Self::Agent,
     ];
 
     pub const fn title(self) -> &'static str {
@@ -47,13 +107,9 @@ impl Tab {
             Self::Bytes => "Bytes",
             Self::Image => "Image",
             Self::Marks => "Marks",
-            Self::Agent => "Agent",
         }
     }
 
-    /// What this tab is waiting on, if it is not built yet. Saying so beats rendering an
-    /// empty list, which looks identical to a bug.
-    /// Column headings, so a column of numbers is not a guessing game.
     /// How wide the one stretchy column is, given the space the panel has.
     ///
     /// Every tab has a handful of fixed numeric columns and one column of text — a name, a
@@ -72,10 +128,15 @@ impl Tab {
         usize::from(width).saturating_sub(fixed).max(8)
     }
 
+    /// Column headings, so a column of numbers is not a guessing game.
     fn columns(self, width: u16) -> Option<String> {
         let flex = self.flex_width(width);
         match self {
-            Self::Functions => Some(format!("   address  {:<flex$}  size  →in ←out", "name")),
+            // `calls`, not `←out`: this column counts the calls the body makes, which is a
+            // different number from the outgoing references `xrefs --from` lists — those
+            // include jumps and data. Two columns both labelled "out" that disagree is worse
+            // than either name alone.
+            Self::Functions => Some(format!("   address  {:<flex$}  size  →in calls", "name")),
             Self::Strings => Some(format!("   address    len  →in  {:<flex$}", "text")),
             Self::Bytes => Some(format!(
                 "   address  {:<w$} ascii",
@@ -85,7 +146,7 @@ impl Tab {
             Self::Marks => Some(format!("    address     {:<flex$}", "note")),
             // The Image tab holds two lists with different columns, so its headings are
             // rows inside it rather than one heading over the whole thing.
-            Self::Image | Self::Pseudocode | Self::Agent => None,
+            Self::Image | Self::Pseudocode => None,
         }
     }
 
@@ -97,26 +158,6 @@ impl Tab {
     fn byte_columns(width: u16) -> usize {
         let room = usize::from(width).saturating_sub(14) / 4;
         (room / 4 * 4).clamp(4, 32)
-    }
-
-    /// Whether arrow keys pick a row here, as opposed to scrolling a view or reading text.
-    ///
-    /// The selection highlight used to be drawn only for rows that carried an address,
-    /// which quietly made a whole tab look inert whenever its entries had none — Mach-O
-    /// imports, for one. What can be selected and what can be navigated to are two
-    /// different questions.
-    pub(crate) const fn selects_rows(self) -> bool {
-        !matches!(self, Self::Agent)
-    }
-
-    const fn pending(self) -> Option<&'static str> {
-        match self {
-            Self::Pseudocode => {
-                Some("needs a decompiler: set external.decompiler and install Ghidra")
-            }
-            Self::Agent => Some("the agent chat arrives in Phase 7"),
-            _ => None,
-        }
     }
 }
 
@@ -136,11 +177,28 @@ pub struct PanelView<'a> {
     pub decomp: &'a redbg_engine::Decompilations,
 }
 
+/// What the arrow keys mean on a given row.
+///
+/// The Image tab's sub-tab strip is itself a row, so `←` and `→` can belong to the row
+/// under the cursor instead of to the tab as a whole: on the strip they move between the
+/// lists, and inside one they open and close what the cursor is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum RowAction {
+    #[default]
+    None,
+    SubTabs,
+    /// A collapsible group, by its index in the document's header list.
+    Group(usize),
+}
+
 /// One row in whatever the panel is showing.
 struct Row {
     /// Where `Enter` goes, and what a filtered list selects. `None` for a row that is only
     /// text: a heading, a message, a line of C that came from no instruction.
     va: Option<Va>,
+    /// What `←` and `→` do on this row. Carried on the row rather than derived from its
+    /// index so that a filtered list still knows which of its rows is which.
+    action: RowAction,
     spans: Vec<Span<'static>>,
 }
 
@@ -164,6 +222,13 @@ pub struct Panel {
     /// One entry per row of the Image tab: the address it goes to, or `None` for a
     /// heading. Both the length and the headings matter, so a `Vec` rather than a count.
     image_addrs: Vec<Option<Va>>,
+    /// Which of the Image tab's lists is showing.
+    image_tab: ImageTab,
+    /// One entry per row of the Image tab: what its arrow keys do.
+    image_actions: Vec<RowAction>,
+    /// Which Signature groups are open. Collapsed by default: the whole point of the view
+    /// is that four hundred header fields fit on one screen as a dozen summaries.
+    expanded: std::collections::BTreeSet<usize>,
     /// Rows the hex view has to offer from the cursor, and the address of the selected
     /// one. Same arrangement as the other tabs whose contents `count` cannot ask for.
     byte_len: usize,
@@ -198,6 +263,7 @@ pub struct Panel {
     /// `selected_address` need, which only the render knows.
     filtered_len: usize,
     filtered_addr: Option<Va>,
+    filtered_action: RowAction,
     /// Rows visible last frame, so paging can move by a screen.
     pub rows: u16,
 }
@@ -209,6 +275,9 @@ impl Panel {
             pseudo_len: 0,
             pseudo_selection: None,
             image_addrs: Vec::new(),
+            image_tab: ImageTab::default(),
+            image_actions: Vec::new(),
+            expanded: std::collections::BTreeSet::new(),
             byte_len: 0,
             byte_addr: None,
             pseudo_fn: None,
@@ -221,6 +290,7 @@ impl Panel {
             filters: [const { String::new() }; Tab::COUNT],
             filtered_len: 0,
             filtered_addr: None,
+            filtered_action: RowAction::None,
             rows: 20,
         }
     }
@@ -261,6 +331,51 @@ impl Panel {
     ///
     /// By name rather than by index: the indices shift whenever a tab is added, and a
     /// hard-coded one silently starts selecting the wrong pane rather than failing.
+    /// Which of the Image tab's lists is showing.
+    pub const fn image_tab(&self) -> ImageTab {
+        self.image_tab
+    }
+
+    /// What `←` and `→` mean on the selected row.
+    fn selected_action(&self) -> RowAction {
+        if self.filter().is_empty() {
+            self.image_actions
+                .get(self.selected())
+                .copied()
+                .unwrap_or_default()
+        } else {
+            self.filtered_action
+        }
+    }
+
+    /// `→` and `←` on the Image tab, acting on whatever the cursor is on.
+    ///
+    /// On the sub-tab strip they move between the lists; on a collapsible group they open
+    /// and close it. A row that is neither ignores them, which is what keeps the list from
+    /// changing out from under a cursor that is inside one.
+    pub fn arrow(&mut self, delta: i64) {
+        match self.selected_action() {
+            RowAction::SubTabs => self.step_image_tab(delta),
+            RowAction::Group(group) => {
+                if delta > 0 {
+                    self.expanded.insert(group);
+                } else {
+                    self.expanded.remove(&group);
+                }
+            }
+            RowAction::None => {}
+        }
+    }
+
+    /// Move between the Image tab's lists. The selection restarts, because row three of the
+    /// sections list means nothing in the imports list.
+    pub fn step_image_tab(&mut self, delta: i64) {
+        self.image_tab = self.image_tab.step(delta);
+        if let Some(slot) = self.selected.get_mut(Tab::Image as usize) {
+            *slot = 0;
+        }
+    }
+
     pub fn show(&mut self, tab: Tab) {
         if let Some(i) = Tab::ALL.iter().position(|t| *t == tab) {
             self.tab = i;
@@ -314,7 +429,6 @@ impl Panel {
             // however many rows the mapped range affords from the cursor.
             Tab::Bytes => self.byte_len,
             Tab::Pseudocode => self.pseudo_len,
-            Tab::Agent => 0,
         }
     }
 
@@ -401,7 +515,6 @@ impl Panel {
             Tab::Image => self.image_addrs.get(self.selected()).copied().flatten(),
             Tab::Pseudocode => self.pseudo_selection.map(Va),
             Tab::Bytes => self.byte_addr,
-            Tab::Agent => None,
         }
     }
 
@@ -475,7 +588,6 @@ impl Panel {
             Tab::Pseudocode => {
                 self.pseudocode_rows(doc, cursor, theme, decomp, focused, view.xref_focus)
             }
-            Tab::Agent => Self::empty(theme, Tab::Agent.pending().unwrap_or("not built yet")),
         };
 
         // Narrowing happens after the rows are built rather than inside each builder: one
@@ -489,7 +601,7 @@ impl Panel {
         }
 
         // An empty list renders one explanatory line, which is not a row to select.
-        let selects = self.tab().selects_rows() && self.count(doc, cursor) > 0;
+        let selects = self.count(doc, cursor) > 0;
         // Usually the selected row *is* row `selected`; in the pseudocode pane the
         // reference rows above the signature push the two apart, and the builder says
         // which row it meant.
@@ -555,6 +667,7 @@ impl Panel {
         if text.is_empty() {
             self.filtered_len = 0;
             self.filtered_addr = None;
+            self.filtered_action = RowAction::None;
             return rows;
         }
         let kept = match redbg_engine::Query::parse(&text) {
@@ -565,11 +678,15 @@ impl Panel {
             Err(e) => {
                 self.filtered_len = 0;
                 self.filtered_addr = None;
+                self.filtered_action = RowAction::None;
                 return Self::empty(theme, &format!("{text}: {}", e.message()));
             }
         };
         self.filtered_len = kept.len();
         self.filtered_addr = kept.get(self.selected()).and_then(|r| r.va);
+        self.filtered_action = kept
+            .get(self.selected())
+            .map_or(RowAction::None, |r| r.action);
         if kept.is_empty() {
             return Self::empty(theme, &format!("nothing matches {text:?}"));
         }
@@ -579,6 +696,7 @@ impl Panel {
     fn empty(theme: &Theme, text: &str) -> Vec<Row> {
         vec![Row {
             va: None,
+            action: RowAction::None,
             spans: vec![Span::styled(
                 format!("  {text}"),
                 Style::default().fg(theme.comment_auto),
@@ -610,6 +728,7 @@ impl Panel {
                 };
                 Row {
                     va: Some(f.va),
+                    action: RowAction::None,
                     spans: vec![
                         Span::styled(
                             format!(" {:>10} ", format!("{:x}", f.va.raw())),
@@ -642,6 +761,7 @@ impl Panel {
                 let refs = doc.xrefs().counts_to(rec.va).total();
                 Row {
                     va: Some(rec.va),
+                    action: RowAction::None,
                     spans: vec![
                         Span::styled(
                             format!(" {:>10} ", format!("{:x}", rec.va.raw())),
@@ -683,6 +803,7 @@ impl Panel {
                 };
                 Row {
                     va: Some(m.va),
+                    action: RowAction::None,
                     spans: vec![
                         Span::styled(format!(" {} ", m.kind.glyph()), Style::default().fg(colour)),
                         Span::styled(
@@ -727,25 +848,7 @@ impl Panel {
                 provider,
                 message,
                 hint,
-            } => {
-                let mut rows = vec![Row {
-                    va: None,
-                    spans: vec![Span::styled(
-                        format!("  {provider}: {message}"),
-                        Style::default().fg(theme.error),
-                    )],
-                }];
-                if let Some(hint) = hint {
-                    rows.push(Row {
-                        va: None,
-                        spans: vec![Span::styled(
-                            format!("  {hint}"),
-                            Style::default().fg(theme.comment_auto),
-                        )],
-                    });
-                }
-                rows
-            }
+            } => Self::failure_rows(theme, &format!("{provider}: {message}"), hint.as_deref()),
             DecompState::Ready {
                 provider,
                 functions,
@@ -813,6 +916,7 @@ impl Panel {
                     .unwrap_or(&result.name);
                 let mut rows = vec![Row {
                     va: None,
+                    action: RowAction::None,
                     spans: vec![Span::styled(
                         format!("  {title} · {provider}"),
                         Style::default()
@@ -825,6 +929,29 @@ impl Panel {
                 rows
             }
         }
+    }
+
+    /// What went wrong, and the hint that goes with it when there is one.
+    fn failure_rows(theme: &Theme, message: &str, hint: Option<&str>) -> Vec<Row> {
+        let mut rows = vec![Row {
+            va: None,
+            action: RowAction::None,
+            spans: vec![Span::styled(
+                format!("  {message}"),
+                Style::default().fg(theme.error),
+            )],
+        }];
+        if let Some(hint) = hint {
+            rows.push(Row {
+                va: None,
+                action: RowAction::None,
+                spans: vec![Span::styled(
+                    format!("  {hint}"),
+                    Style::default().fg(theme.comment_auto),
+                )],
+            });
+        }
+        rows
     }
 
     /// The lines of C, with the function's cross-references hung above the signature.
@@ -859,6 +986,7 @@ impl Panel {
                     }
                     rows.push(Row {
                         va: Some(r.addr),
+                        action: RowAction::None,
                         spans: vec![self.xref_span(doc, r, theme, 0, selected)],
                     });
                 }
@@ -885,6 +1013,7 @@ impl Panel {
                     .ok()
                     .and_then(|n| result.addrs_for(n).first().copied())
                     .map(redbg_model::Va),
+                action: RowAction::None,
                 spans,
             });
         }
@@ -927,25 +1056,144 @@ impl Panel {
         let import_flex = usize::from(self.width).saturating_sub(32).max(8);
         // address(12) + size(9) + perm(3) + separators
         let section_flex = usize::from(self.width).saturating_sub(26).max(8);
-        let mut rows = Vec::new();
-        rows.extend(Self::group(
-            theme,
-            "imports & exports",
-            &format!("   address  kind    {:<import_flex$}  size  refs", "name"),
-        ));
-        rows.extend(Self::import_rows(doc, theme, import_flex));
-        rows.push(Row {
-            va: None,
-            spans: vec![Span::raw(" ")],
-        });
-        rows.extend(Self::group(
-            theme,
-            "sections",
-            &format!("   address  {:<section_flex$} size  perm", "name"),
-        ));
-        rows.extend(Self::section_rows(doc, theme, section_flex));
+        // the same, plus the file offset the segment is read from
+        let segment_flex = usize::from(self.width).saturating_sub(37).max(8);
+
+        let mut rows = vec![self.image_tab_strip(theme)];
+        match self.image_tab {
+            ImageTab::Sections => {
+                rows.extend(Self::group(
+                    theme,
+                    "sections",
+                    &format!("   address  {:<section_flex$} size  perm", "name"),
+                ));
+                rows.extend(Self::section_rows(doc, theme, section_flex));
+            }
+            ImageTab::Segments => {
+                rows.extend(Self::group(
+                    theme,
+                    "segments",
+                    &format!(
+                        "   address  {:<segment_flex$}     file      size  perm",
+                        "name"
+                    ),
+                ));
+                rows.extend(Self::segment_rows(doc, theme, segment_flex));
+            }
+            ImageTab::Imports | ImageTab::Exports => {
+                let imports = self.image_tab == ImageTab::Imports;
+                rows.extend(Self::group(
+                    theme,
+                    if imports { "imports" } else { "exports" },
+                    &format!("   address  {:<import_flex$}  size  refs", "name"),
+                ));
+                rows.extend(Self::linked_rows(doc, theme, import_flex, imports));
+            }
+            ImageTab::Signature => rows.extend(self.signature_rows(doc, theme)),
+        }
         self.image_addrs = rows.iter().map(|r| r.va).collect();
+        self.image_actions = rows.iter().map(|r| r.action).collect();
         rows
+    }
+
+    /// Every header the format declares, collapsed to one line each until it is opened.
+    ///
+    /// One list rather than a tab apiece: "what does this file say about itself" is a
+    /// single question, and the answer is a dozen summaries that fit on one screen — the
+    /// four hundred fields behind them do not, which is what the `+` is for.
+    fn signature_rows(&self, doc: &Document, theme: &Theme) -> Vec<Row> {
+        let groups = doc.headers();
+        if groups.is_empty() {
+            return Self::empty(theme, "this binary declares no headers");
+        }
+        // Name and value share the pane down the middle, wide enough for `dll
+        // characteristics` where there is room and never so wide the value vanishes.
+        let label = (usize::from(self.width) / 2).clamp(10, 26);
+        let value_width = usize::from(self.width).saturating_sub(label + 6).max(8);
+
+        let mut rows = Vec::new();
+        for (i, group) in groups.iter().enumerate() {
+            let open = self.expanded.contains(&i);
+            let mut spans = vec![
+                Span::styled(
+                    if open { " - " } else { " + " },
+                    Style::default().fg(theme.chrome),
+                ),
+                Span::styled(
+                    format!("{:<label$}", truncate(&group.name, label)),
+                    Style::default()
+                        .fg(theme.chrome_focus)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !group.summary.is_empty() {
+                spans.push(Span::styled(
+                    format!("  {}", truncate(&group.summary, value_width)),
+                    Style::default().fg(theme.comment_auto),
+                ));
+            }
+            rows.push(Row {
+                // `Enter` goes to the header itself where it is mapped — the DOS header is
+                // at the image base, and a signature found mid-file is a place in the
+                // listing. `←`/`→` are what open and close it.
+                va: group.va,
+                action: RowAction::Group(i),
+                spans,
+            });
+            if !open {
+                continue;
+            }
+            for field in &group.fields {
+                rows.push(Row {
+                    va: field.va,
+                    action: RowAction::None,
+                    spans: vec![
+                        Span::styled(
+                            format!("     {:<label$}", truncate(&field.name, label)),
+                            Style::default().fg(theme.symbol),
+                        ),
+                        Span::styled(
+                            format!("  {}", truncate(&field.value, value_width)),
+                            Style::default().fg(if field.va.is_some() {
+                                theme.addr
+                            } else {
+                                theme.comment_auto
+                            }),
+                        ),
+                    ],
+                });
+            }
+        }
+        rows
+    }
+
+    /// The `Sections · Segments · Imports · Exports · Signature` strip at the top of the
+    /// Image tab, abbreviated when the panel is too narrow to spell it out.
+    fn image_tab_strip(&self, theme: &Theme) -> Row {
+        let full: usize = ImageTab::ALL.iter().map(|t| t.title().len() + 3).sum();
+        let long = full <= usize::from(self.width);
+        let mut spans = vec![Span::raw(" ")];
+        for (i, tab) in ImageTab::ALL.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(theme.chrome)));
+            }
+            let style = if *tab == self.image_tab {
+                Style::default()
+                    .fg(theme.chrome_focus)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.chrome)
+            };
+            spans.push(Span::styled(
+                if long { tab.title() } else { tab.short_title() },
+                style,
+            ));
+        }
+        Row {
+            va: None,
+            action: RowAction::SubTabs,
+            spans,
+        }
     }
 
     /// A group label and its column headings, for a tab that holds more than one list.
@@ -953,6 +1201,7 @@ impl Panel {
         vec![
             Row {
                 va: None,
+                action: RowAction::None,
                 spans: vec![Span::styled(
                     format!(" {label}"),
                     Style::default()
@@ -962,6 +1211,7 @@ impl Panel {
             },
             Row {
                 va: None,
+                action: RowAction::None,
                 spans: vec![Span::styled(
                     columns.to_string(),
                     Style::default()
@@ -972,18 +1222,30 @@ impl Panel {
         ]
     }
 
-    fn import_rows(doc: &Document, theme: &Theme, flex: usize) -> Vec<Row> {
-        let symbols: Vec<_> = doc.linked_symbols().collect();
+    /// The imports or the exports, as one list. They share every column, so they share the
+    /// renderer and differ only in which half of `linked_symbols` they keep.
+    fn linked_rows(doc: &Document, theme: &Theme, flex: usize, imports: bool) -> Vec<Row> {
+        let symbols: Vec<_> = doc
+            .linked_symbols()
+            .filter(|s| s.is_import == imports)
+            .collect();
         if symbols.is_empty() {
-            return Self::empty(theme, "this binary imports and exports nothing");
+            return Self::empty(
+                theme,
+                if imports {
+                    "this binary imports nothing"
+                } else {
+                    "this binary exports nothing"
+                },
+            );
         }
         symbols
             .iter()
             .map(|s| {
-                let (kind, colour) = if s.is_import {
-                    ("import", theme.symbol_heuristic)
+                let colour = if s.is_import {
+                    theme.symbol_heuristic
                 } else {
-                    ("export", theme.symbol)
+                    theme.symbol
                 };
                 let renamed = doc.marks().name(s.va);
                 let name = renamed.unwrap_or_else(|| s.display_name());
@@ -1007,12 +1269,9 @@ impl Panel {
                 };
                 Row {
                     va: bound.then_some(s.va),
+                    action: RowAction::None,
                     spans: vec![
                         Span::styled(format!(" {address:>10} "), Style::default().fg(theme.addr)),
-                        Span::styled(
-                            format!("{kind:<8}"),
-                            Style::default().fg(theme.comment_auto),
-                        ),
                         Span::styled(
                             format!("{:<flex$}", truncate(name, flex)),
                             Style::default().fg(colour),
@@ -1032,6 +1291,7 @@ impl Panel {
             .iter()
             .map(|s| Row {
                 va: Some(s.va),
+                action: RowAction::None,
                 spans: vec![
                     Span::styled(
                         format!(" {:>10} ", format!("{:x}", s.va.raw())),
@@ -1048,6 +1308,44 @@ impl Panel {
                     ),
                     Span::styled(
                         format!("{:>9}  {}", s.size, s.perms.as_str()),
+                        Style::default().fg(theme.comment_auto),
+                    ),
+                ],
+            })
+            .collect()
+    }
+
+    /// What the loader maps, file offset included — the translation the sections list
+    /// cannot make, and the only view in which the file headers appear at all.
+    fn segment_rows(doc: &Document, theme: &Theme, flex: usize) -> Vec<Row> {
+        let segments = doc.segments();
+        if segments.is_empty() {
+            return Self::empty(theme, "this binary declares no segments");
+        }
+        segments
+            .iter()
+            .map(|s| Row {
+                va: Some(s.va),
+                action: RowAction::None,
+                spans: vec![
+                    Span::styled(
+                        format!(" {:>10} ", format!("{:x}", s.va.raw())),
+                        Style::default().fg(theme.addr),
+                    ),
+                    Span::styled(
+                        format!(
+                            "{:<flex$}",
+                            truncate(doc.marks().name(s.va).unwrap_or(&s.name), flex)
+                        ),
+                        Style::default().fg(theme.symbol),
+                    ),
+                    Span::styled(
+                        format!(
+                            "{:>9} {:>9}  {}",
+                            format!("{:x}", s.file_off.raw()),
+                            s.size,
+                            s.perms.as_str()
+                        ),
                         Style::default().fg(theme.comment_auto),
                     ),
                 ],
@@ -1099,6 +1397,7 @@ impl Panel {
                     .collect();
                 Row {
                     va: Some(va),
+                    action: RowAction::None,
                     spans: vec![
                         Span::styled(
                             format!(" {:>10} ", format!("{:x}", va.raw())),
@@ -1136,5 +1435,210 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 impl Default for Panel {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod image_tabs {
+    use super::ImageTab;
+
+    #[test]
+    fn the_sub_tabs_cycle_both_ways() {
+        assert_eq!(ImageTab::Sections.step(1), ImageTab::Segments);
+        assert_eq!(ImageTab::Segments.step(1), ImageTab::Imports);
+        assert_eq!(ImageTab::Exports.step(1), ImageTab::Signature);
+        // And wrap at both ends, so neither arrow ever dead-ends.
+        assert_eq!(ImageTab::Signature.step(1), ImageTab::Sections);
+        assert_eq!(ImageTab::Sections.step(-1), ImageTab::Signature);
+    }
+
+    #[test]
+    fn sections_is_where_the_image_tab_opens() {
+        assert_eq!(ImageTab::default(), ImageTab::Sections);
+        assert_eq!(ImageTab::ALL.len(), 5);
+    }
+
+    #[test]
+    fn switching_sub_tabs_restarts_the_selection() {
+        // Row three of the sections list means nothing in the imports list.
+        let mut panel = super::Panel::new();
+        panel.show(super::Tab::Image);
+        panel.set_selected(5);
+        assert_eq!(panel.selected(), 5);
+        panel.step_image_tab(1);
+        assert_eq!(panel.image_tab(), ImageTab::Segments);
+        assert_eq!(panel.selected(), 0);
+    }
+}
+
+#[cfg(test)]
+mod image_preview {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{ImageTab, Panel, PanelView, Tab};
+    use crate::theme::Theme;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn open(fixture: &str) -> redbg_engine::Document {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(fixture);
+        redbg_engine::Document::open(
+            &path,
+            &redbg_engine::LoadOptions {
+                arch: None,
+                raw: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn on_tab(tab: ImageTab) -> Panel {
+        let mut panel = Panel::new();
+        panel.show(Tab::Image);
+        while panel.image_tab() != tab {
+            panel.step_image_tab(1);
+        }
+        panel
+    }
+
+    fn render_of(fixture: &str, tab: ImageTab) -> String {
+        let doc = open(fixture);
+        let mut panel = on_tab(tab);
+        draw(&mut panel, &doc)
+    }
+
+    /// One frame, as the characters that reached the screen.
+    fn draw(panel: &mut Panel, doc: &redbg_engine::Document) -> String {
+        let theme = Theme::dark();
+        let decomp = redbg_engine::Decompilations::default();
+        let backend = TestBackend::new(64, 12);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            panel.render(
+                f,
+                area,
+                doc,
+                doc.start_address().unwrap_or(redbg_model::Va::ZERO),
+                &PanelView {
+                    theme: &theme,
+                    marquee: 0,
+                    focused: true,
+                    filter_editing: false,
+                    xref_focus: None,
+                    decomp: &decomp,
+                },
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn render(tab: ImageTab) -> String {
+        render_of("macho-x86_64", tab)
+    }
+
+    #[test]
+    fn each_sub_tab_shows_its_own_list_and_marks_itself_active() {
+        for tab in ImageTab::ALL {
+            let screen = render(tab);
+            // The strip is always there, naming every sub-tab.
+            for name in ImageTab::ALL.map(ImageTab::title) {
+                assert!(screen.contains(name), "{name} missing from:\n{screen}");
+            }
+            // And the body is the chosen list, not the others.
+            let body = screen.to_lowercase();
+            match tab {
+                ImageTab::Sections => assert!(body.contains("perm"), "sections columns:\n{screen}"),
+                ImageTab::Imports => {
+                    assert!(body.contains("imports"), "imports heading:\n{screen}");
+                }
+                ImageTab::Exports => {
+                    assert!(body.contains("exports"), "exports heading:\n{screen}");
+                }
+                // The file offset column is what the sections list cannot show.
+                ImageTab::Segments => assert!(body.contains("file"), "segments columns:\n{screen}"),
+                // Every group starts closed, so every row of the body is a `+`.
+                ImageTab::Signature => assert!(screen.contains(" + "), "closed groups:\n{screen}"),
+            }
+        }
+    }
+
+    #[test]
+    fn signature_groups_start_closed() {
+        let screen = render(ImageTab::Signature);
+        assert!(
+            screen.contains("mach header"),
+            "the group is listed:\n{screen}"
+        );
+        assert!(
+            !screen.contains("cpusubtype"),
+            "but its fields stay closed:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn arrows_belong_to_the_row_the_cursor_is_on() {
+        let doc = open("macho-x86_64");
+        let mut panel = on_tab(ImageTab::Signature);
+        draw(&mut panel, &doc);
+
+        // Row zero is the strip itself, so the arrows move between the lists there.
+        panel.arrow(1);
+        assert_eq!(panel.image_tab(), ImageTab::Sections);
+        panel.arrow(-1);
+        assert_eq!(panel.image_tab(), ImageTab::Signature);
+
+        // Inside the list they open and close the group under the cursor, and the list
+        // stays put while they do it.
+        draw(&mut panel, &doc);
+        panel.set_selected(1);
+        panel.arrow(1);
+        let screen = draw(&mut panel, &doc);
+        assert_eq!(panel.image_tab(), ImageTab::Signature, "still on Signature");
+        assert!(screen.contains("cpusubtype"), "opened:\n{screen}");
+
+        panel.arrow(-1);
+        let screen = draw(&mut panel, &doc);
+        assert!(!screen.contains("cpusubtype"), "closed again:\n{screen}");
+    }
+
+    #[test]
+    fn a_row_with_nothing_to_open_ignores_the_arrows() {
+        let doc = open("macho-x86_64");
+        let mut panel = on_tab(ImageTab::Sections);
+        draw(&mut panel, &doc);
+        // The column heading under the strip: neither a sub-tab nor a group.
+        panel.set_selected(2);
+        panel.arrow(1);
+        assert_eq!(
+            panel.image_tab(),
+            ImageTab::Sections,
+            "the list must not change under a cursor that is inside it"
+        );
+    }
+
+    #[test]
+    #[ignore = "prints the Image sub-tabs: cargo test -p redbg-tui image_sub_tab_preview -- --ignored --nocapture"]
+    fn image_sub_tab_preview() {
+        for fixture in ["macho-x86_64", "pe-x86_64.exe"] {
+            for tab in ImageTab::ALL {
+                println!(
+                    "--- {fixture} · {} ---\n{}\n",
+                    tab.title(),
+                    render_of(fixture, tab)
+                );
+            }
+        }
     }
 }

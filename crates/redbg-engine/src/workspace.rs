@@ -62,7 +62,17 @@ const MAX_TABS: usize = 32;
 
 impl Workspace {
     pub fn open(path: impl AsRef<Path>, options: &LoadOptions) -> Result<Self> {
-        let doc = Document::open(path, options)?;
+        Self::open_watched(path, options, &redbg_analysis::Monitor::new())
+    }
+
+    /// Open the first document with a watcher, so a cold analysis can show progress and be
+    /// cancelled. See [`Document::open_watched`].
+    pub fn open_watched(
+        path: impl AsRef<Path>,
+        options: &LoadOptions,
+        monitor: &redbg_analysis::Monitor,
+    ) -> Result<Self> {
+        let doc = Document::open_watched(path, options, monitor)?;
         Ok(Self {
             tabs: vec![Tab {
                 doc,

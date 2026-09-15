@@ -114,7 +114,8 @@ impl PatchDialog {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(" edit {} ", self.va))
-            .border_style(theme.border(true));
+            .border_style(theme.border(true))
+            .style(Style::default().bg(theme.bg));
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
 

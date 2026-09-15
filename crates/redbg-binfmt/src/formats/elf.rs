@@ -2,8 +2,8 @@
 
 use goblin::elf::{Elf, program_header::PT_LOAD, section_header};
 use redbg_model::{
-    Arch, BinFormat, Endian, ErrorCode, FileOffset, Perms, Provenance, RedbgError, Result, Section,
-    SectionKind, Segment, Symbol, SymbolKind, Va,
+    Arch, BinFormat, Endian, ErrorCode, FileOffset, HeaderGroup, Perms, Provenance, RedbgError,
+    Result, Section, SectionKind, Segment, Symbol, SymbolKind, Va,
 };
 
 use crate::addrmap::MapEntry;
@@ -38,6 +38,7 @@ pub fn load(file: MappedFile) -> Result<LoadedImage> {
         true,
         &mut symbols,
     );
+    bind_imports(&elf, &mut symbols);
 
     let image_base = entries
         .iter()
@@ -58,12 +59,14 @@ pub fn load(file: MappedFile) -> Result<LoadedImage> {
         sections: collect_sections(&elf),
         segments,
         symbols,
+        headers: headers(&file, &elf),
         // ELF has no equivalent of LC_FUNCTION_STARTS; its symbol table is the source.
         function_starts: Vec::new(),
         slices: Vec::new(),
         slice_offset: FileOffset::ZERO,
         entries,
         warnings,
+        fixups: crate::fixups::ChainedFixups::default(),
         file,
     }))
 }
@@ -198,6 +201,59 @@ fn collect_symbols(
     }
 }
 
+/// Give each imported symbol the address code actually reaches it through.
+///
+/// An undefined dynamic symbol has `st_value == 0`: the symbol table says *what* is imported
+/// and nothing about *where*. The relocations say where. `.rela.plt` names the GOT slot each
+/// PLT stub jumps through, and `.rela.dyn`'s `GLOB_DAT` entries name the slots data
+/// references go through. Without these every import in an ELF sits at address zero, so a
+/// `call` into the PLT resolves to nothing and the listing shows `sub_2ecd0` where it should
+/// show `malloc`.
+///
+/// The slot, not the stub. Deriving the stub address would mean assuming the PLT's layout —
+/// sixteen bytes an entry, one header entry, unless the binary uses `.plt.sec`, unless it is
+/// `AArch64` — and being quietly wrong on anything that does not match. The slot address comes
+/// from the relocation itself and is a fact. Naming the stubs is then a matter of following
+/// the jump, which is [`redbg_analysis`]'s job because it needs a disassembler.
+fn bind_imports(elf: &Elf, out: &mut Vec<Symbol>) {
+    let mut bind = |reloc: &goblin::elf::Reloc, kind: SymbolKind| {
+        if out.len() >= MAX_SYMBOLS || reloc.r_offset == 0 {
+            return;
+        }
+        let Some(sym) = elf.dynsyms.get(reloc.r_sym) else {
+            return;
+        };
+        // A relocation against a defined symbol is not an import; it is this binary's own
+        // address being written into its own table.
+        if sym.st_shndx != 0 {
+            return;
+        }
+        let Some(name) = elf.dynstrtab.get_at(sym.st_name).filter(|n| !n.is_empty()) else {
+            return;
+        };
+        out.push(Symbol {
+            demangled: demangle(name),
+            name: name.to_string(),
+            va: Va(reloc.r_offset),
+            size: None,
+            kind,
+            source: Provenance::Import,
+            is_import: true,
+            is_export: false,
+        });
+    };
+
+    for reloc in &elf.pltrelocs {
+        bind(&reloc, SymbolKind::Thunk);
+    }
+    for reloc in &elf.dynrelas {
+        bind(&reloc, SymbolKind::Object);
+    }
+    for reloc in &elf.dynrels {
+        bind(&reloc, SymbolKind::Object);
+    }
+}
+
 fn clamp_to_file(file: &MappedFile, offset: u64, len: u64) -> u64 {
     len.min(file.len().saturating_sub(offset.min(file.len())))
 }
@@ -253,3 +309,131 @@ fn arch_of(elf: &Elf) -> Arch {
         _ => Arch::Unknown,
     }
 }
+
+/// Every header this file carries, decoded, plus what a signature scan found in it.
+fn headers(file: &MappedFile, elf: &Elf) -> Vec<HeaderGroup> {
+    let mut groups = vec![elf_header_group(elf), program_header_group(elf)];
+    if let Some(build_id) = build_id_group(file, elf) {
+        groups.push(build_id);
+    }
+    groups.push(crate::headers::magic_scan(file.bytes()));
+    groups
+}
+
+fn elf_header_group(elf: &Elf) -> HeaderGroup {
+    use goblin::elf::header;
+    let h = &elf.header;
+    let class = header::class_to_str(h.e_ident.get(header::EI_CLASS).copied().unwrap_or(0));
+    let mut g = HeaderGroup::new(
+        "elf header",
+        format!("{class}, {}, {}", header::et_to_str(h.e_type), arch_of(elf)),
+    )
+    .at(FileOffset::ZERO);
+    g.push("e_ident", ident_text(&h.e_ident));
+    g.push("class", class);
+    g.push(
+        "data",
+        if elf.little_endian {
+            "2's complement, little endian"
+        } else {
+            "2's complement, big endian"
+        },
+    );
+    g.push(
+        "os/abi",
+        format!(
+            "{:#x}",
+            h.e_ident.get(header::EI_OSABI).copied().unwrap_or(0)
+        ),
+    );
+    g.push(
+        "e_type",
+        format!("{:#06x}  {}", h.e_type, header::et_to_str(h.e_type)),
+    );
+    g.push(
+        "e_machine",
+        format!("{:#06x}  {}", h.e_machine, arch_of(elf)),
+    );
+    g.push("e_version", format!("{:#x}", h.e_version));
+    if h.e_entry == 0 {
+        g.push("e_entry", "0");
+    } else {
+        g.push_jump("e_entry", format!("{:#x}", h.e_entry), Va(h.e_entry));
+    }
+    g.push_at(
+        "e_phoff",
+        format!("{:#x}  {} × {} bytes", h.e_phoff, h.e_phnum, h.e_phentsize),
+        FileOffset(h.e_phoff),
+    );
+    g.push_at(
+        "e_shoff",
+        format!("{:#x}  {} × {} bytes", h.e_shoff, h.e_shnum, h.e_shentsize),
+        FileOffset(h.e_shoff),
+    );
+    g.push("e_flags", format!("{:#x}", h.e_flags));
+    g.push("e_ehsize", format!("{:#x}", h.e_ehsize));
+    g.push("e_shstrndx", h.e_shstrndx.to_string());
+    g
+}
+
+fn ident_text(ident: &[u8]) -> String {
+    ident
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The program headers, including the ones that are not `PT_LOAD` and so never appear in
+/// the Segments list: the interpreter, the note segments, the stack permissions.
+fn program_header_group(elf: &Elf) -> HeaderGroup {
+    use goblin::elf::program_header;
+    let mut g = HeaderGroup::new(
+        "program headers",
+        format!("{} entries", elf.program_headers.len()),
+    )
+    .at(FileOffset(elf.header.e_phoff));
+    for ph in elf.program_headers.iter().take(MAX_SEGMENTS) {
+        g.push_at(
+            program_header::pt_to_str(ph.p_type),
+            format!(
+                "{} {:#x} → {:#x}  {:#x}/{:#x} bytes  align {:#x}",
+                Perms::new(ph.is_read(), ph.is_write(), ph.is_executable()).as_str(),
+                ph.p_offset,
+                ph.p_vaddr,
+                ph.p_filesz,
+                ph.p_memsz,
+                ph.p_align
+            ),
+            FileOffset(ph.p_offset),
+        );
+    }
+    g
+}
+
+/// The GNU build id: the nearest thing ELF has to a code signature, and what a symbol
+/// server is keyed on.
+fn build_id_group(file: &MappedFile, elf: &Elf) -> Option<HeaderGroup> {
+    use goblin::elf::note;
+    let notes = elf.iter_note_headers(file.bytes())?;
+    let mut g = HeaderGroup::new("notes", String::new());
+    let mut build_id = None;
+    for note in notes.take(MAX_NOTES).flatten() {
+        let hex = crate::headers::hex(note.desc);
+        if note.n_type == note::NT_GNU_BUILD_ID && build_id.is_none() {
+            build_id = Some(hex.clone());
+        }
+        g.push(format!("{} {}", note.name, note.type_to_str()), hex);
+    }
+    if g.is_empty() {
+        return None;
+    }
+    g.summary = build_id.map_or_else(
+        || format!("{} entries", g.fields.len()),
+        |id| format!("build id {id}"),
+    );
+    Some(g)
+}
+
+/// A cap: the note count comes out of the file like everything else.
+const MAX_NOTES: usize = 256;

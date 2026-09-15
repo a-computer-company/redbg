@@ -87,9 +87,10 @@ Build the registry before adding the missing commands, or the same drift recurs.
 
 - **`redbg serve --stdio`** (PLAN.md Phase 5) — a long-lived NDJSON session holding the
   analysed binary in memory. Analysing once and answering a hundred questions beats a
-  hundred cold starts. Design it so an MCP adapter is a thin shim later.
+  hundred cold starts.
 - **Shell completions and a man page** (`clap_complete`, `clap_mangen`).
-- **`docs/AGENTS.md`** — how an agent should drive redbg, with worked examples.
+- **Worked examples for agents** — `--agents-read-this` orients; a walkthrough of a real
+  investigation would go further.
 
 ---
 
@@ -166,28 +167,54 @@ config. The survey it needs already exists in `redbg-extern`.
 These were not asked for; they are things that are wrong, incomplete, or silently
 misleading, and each has a concrete symptom.
 
-### Analysis is synchronous at load
+### Analysis is synchronous at load — **done**
 
-PLAN.md §7.5 specifies tiered analysis (T0–T4) that streams with visible progress and is
-cancellable. What exists is a synchronous sweep, descent and string scan inside
-`Document::open`. `/bin/ls` is instant and a 13 MB binary is 0.17 s, but a 200 MB firmware
-image would block with no progress and no way out. **The tiering matters most for exactly
-the files this tool is for.**
+T1 is a parallel chunked sweep (`sweep_parallel`), T3 runs alongside T2, every tier reports
+into a shared `Monitor`, and the TUI enters the terminal before opening so a cold analysis
+draws `T1 ▓▓▓▓░░ 74%` and takes `Esc`. Cancelling exits with status 5 rather than half an
+index — a partial bitmap is not a smaller answer, it is a wrong one.
 
-### Search is partly built
+On a 5.8 MB library: 2.08 s → 1.47 s cold, of which descent is now the bulk.
+
+What is *not* done: results do not stream in tier by tier. The UI is usable only once the
+open returns, because a `Document` owns a Capstone handle that is not `Send`, so it cannot
+be built on a worker and handed over. The screen moved to the worker instead, which buys
+progress and cancellation but not incremental publication.
+
+### Cold analysis is cached — **done**
+
+`crates/redbg-engine/src/snapshot.rs` writes the columnar index to the session's `index/`
+directory keyed by content hash, architecture and an analysis schema version. Warm open is
+`mmap` + validate + bulk array reads: **8–10 ms** for that 5.8 MB library against 1.5 s of
+analysis, and `redbg info` on it went 2.13 s → 0.045 s.
+
+Not literally zero-deserialisation as PLAN.md §8 describes it — the arrays are copied out
+rather than borrowed from the mapping, because borrowing needs a self-referential struct and
+the workspace denies `unsafe_code` outside `mmap.rs`. Addresses are stored as 32-bit offsets
+from a base to halve what has to be copied.
+
+### Search is partly built — **mostly done**
 
 Ctrl-F searches the listing and filters the panel tab on show; `redbg search -q …` reaches
-the same engine. Implemented scopes: unscoped (the rendered listing row, headers and inline
-names included), `re:`, `sym:`, `str:`, `bytes:` with `??` wildcards, `insn:`, `call:`.
+the same engine. Scopes: unscoped (the rendered listing row, headers and inline names
+included), `sym:`, `str:`, `bytes:` with `??` wildcards, `insn:`, `imm:`, `reg:`, `pseudo:`,
+`call:`, each optionally followed by `re:` or `fuzzy:`.
 
-Still to do from PLAN.md §9.6:
+- **`imm:`** compares numbers rather than text, so `imm:4096` finds `mov w1, #0x1000`. It
+  reads signs (`imm:-8` finds `[rbp - 8]`) and does not mistake `r15` for the number 15.
+- **`reg:`** uses capstone's operand access lists, not the operand text, so `reg:x1` finds
+  `str x0, [x1]` and `reg:rax` finds `eax`.
+- **`pseudo:`** searches decompilations already cached in the session. It never starts a
+  decompiler run to answer a search, and an empty cache is reported as an empty cache.
+- **Fuzzy matching** is `fuzzy:`, ranked so `mem` puts `memcpy` above
+  `__cxx_managed_epilogue_memoisation`. Written in-house rather than with `nucleo` because
+  every good fuzzy matcher on crates.io is copyleft and `deny.toml` is permissive-only.
+- **Cancellable**, via the same `Monitor` the analysis tiers use: `Esc` stops a scan and it
+  reports what it found and that it was stopped, which is a third answer distinct from
+  "no matches" and "out of budget".
 
-- **`imm:`, `reg:`, `pseudo:`** — parsed and refused by name (Law 9), not implemented.
-- **Fuzzy name matching.** `sym:` is substring or regex; the plan calls for `nucleo`, so
-  that typing `chklic` finds `check_license`.
-- **Streaming, cancellable searches.** A search runs to completion on the keystroke and is
-  capped at 2,000,000 decoded instructions, reporting `truncated` when it stops. On a
-  200 MB image that cap is doing real work; it should be a background job instead.
+Still not **streaming**: results arrive when the scan finishes rather than appearing one by
+one, for the same `Send` reason as the analysis tiers.
 - **Parse errors as you type** in the find box. The panel filter does this; the listing
   find reports on Enter.
 - **`--json` for search is there, but there is no `redbg search --scope` form** — the scope
@@ -208,16 +235,15 @@ lists, so x86 and aarch64 are covered and every other architecture answers "I ca
 rather than "nothing writes it". A `bl`/`call` is not treated as writing the return
 register: that is an ABI convention, not something the encoding says.
 
-### Cross-reference cap is silent
+### Cross-reference cap is silent — **done**
 
-Capped at 32 lines per row with no "… N more" indicator. A function with 200 callers shows
-32 and says nothing.
+`Document::references_capped` returns what it dropped, the listing draws `… N more` above
+the stack, and `redbg xrefs` prints the same and carries `hidden` in its JSON.
 
-### Two different meanings of "outgoing"
+### Two different meanings of "outgoing" — **done**
 
-The Functions panel's `←out` column counts **calls**; the listing's outgoing references
-count **everything leaving the function**, including data pointers. Both are useful, but the
-numbers disagree and nothing explains why. Pick one definition or label them distinctly.
+The column is labelled `calls`, in the panel and in `redbg functions`, because that is what
+it counts. `xrefs --from` keeps "references from", which is the other, wider question.
 
 ### Import addresses on PE and ELF
 
@@ -227,29 +253,45 @@ indirect symbol table, the stub is seeded as a named function, and a call render
 `imports()`, which reads `LC_DYLD_INFO` bind opcodes — returns nothing at all on anything
 built for macOS 12 or later, because Apple now emits `LC_DYLD_CHAINED_FIXUPS` instead.
 
-PE's import address table and ELF's PLT still need the equivalent treatment: on those
-formats an imported call is still a bare address.
+**Done for PE and ELF too.** goblin's `Import::rva` is the hint/name string, not the slot;
+`Import::offset` is the IAT entry, and using the wrong one put every PE import a few bytes
+apart in `.idata` where no code points. ELF imports have `st_value == 0` in the symbol table,
+so the addresses come from `.rela.plt` and `.rela.dyn` instead.
 
-### PE and ELF have no function-start table
+Stub naming is one shared pass in `redbg-analysis` (`bind_thunks`) that follows the jump
+rather than assuming a layout, so a lazy PLT, a `.plt.sec` entry, an `adrp`/`ldr`/`br`
+sequence and an MSVC `jmp [__imp_x]` all work. On IDA's aarch64 Android debug server it names
+167 stubs; `call 0x2ed30` now renders as `; malloc`.
 
-Mach-O's `LC_FUNCTION_STARTS` is what took `/bin/ls` from 22 discovered functions to 94. PE
-has an equivalent in `.pdata` (x64 exception directory); ELF has none, so it leans on symbols
-plus descent plus prologue scanning. Decoding `.pdata` would make stripped Windows binaries
-markedly better.
+PLT entries nothing reachable calls are still `sub_`: they are never discovered as functions.
+That is function discovery, not binding.
 
-### Only one decompiler provider
+### PE and ELF have no function-start table — **done for PE**
 
-Ghidra works. Binary Ninja, IDA and radare2 are listed in Settings and will fail with
-"no decompiler provider named …". Either implement them or hide what is not there.
+`.pdata` (the x64/ARM64 exception directory) is now read into `function_starts`, deduped —
+chained unwind info gives one function several entries. The bundled PE fixture went from 34
+discovered functions to 91, with real extents. x86-32 PE has no exception directory and ELF
+has no equivalent at all, so both still lean on symbols, descent and prologue scanning.
+
+### Only one decompiler provider — **partly**
+
+Ghidra and IDA both work. Binary Ninja and radare2 are hidden from the setup wizard and the
+settings dialog rather than offered and failing at the point of use; `provider_by_name` still
+names them as planned, so an existing config that says `binaryninja` gets an explanation.
 
 ### No command palette, no rebindable keys
 
 PLAN.md §6 and §10 specify both, including `ida`/`binja` keymap presets. Keys are hard-coded.
 
-### Theme is hard-coded
+### Theme is hard-coded — **done**
 
-One dark theme in source. No TOML themes, no light theme, no `--ascii`, no `NO_COLOR`
-handling in the TUI (the CLI honours it).
+Nine themes ship (`dark`, `monokai`, `monokai-pro`, `dracula`, `nord`, `gruvbox`, `one-dark`,
+`tokyo-night`, `catppuccin`, `mono`), chosen in Settings → Display or with `ui.theme` /
+the config file, and `NO_COLOR` now reaches the greyscale one as a render-time override. The
+choice persists: the dialog writes `ui.theme` back to the user's config on close, surgically.
+Still to come: the *other* settings the dialog edits are still session-only — the same
+`set_user_value` mechanism would persist them, which is Phase 8's job for the set as a whole —
+and a light theme, since every palette here is dark.
 
 ### No snapshot tests for the TUI
 
@@ -296,22 +338,24 @@ Depends on a `MemorySource` that can be written to — the trait is already ther
 the debugger will want the same thing, so this is shared groundwork rather than a detour.
 Must be loudly sandboxed: this executes bytes from the target.
 
-### Binary diffing
+### Binary diffing — **first cut done**
 
-Match functions between two builds and report what changed — the standard workflow for patch
-analysis and malware variants. The multi-document workspace already holds both binaries, so
-the missing piece is a similarity metric (basic-block structure, call-graph position,
-instruction mnemonic histograms) and a UI for the matched/changed/new sets.
+`redbg diff a b` matches functions by an address-invariant mnemonic fingerprint then by name,
+reporting identical / renamed / changed / added / removed (`redbg_engine::diff`). `--decompile` shows an LCS line diff of each changed function's pseudocode, matching now uses a
+coarse hash for pairing and a fine one for change detection (so an edited constant is caught),
+and a `MinHash` similarity pass matches functions through inlining and optimisation. Still to
+come: a byte-level diff, and call-graph-aware matching for functions whose bodies changed too
+much for gram overlap.
 
-### Types and structures
+### Types and structures — **first cut done**
 
-Define structs and enums and apply them to addresses, so `[rax+8]` reads as `->next`. Large:
-a type system, a parser for C-like declarations, per-address type state, and rendering that
-threads types through the listing and the decompiler pane. Worth it for anything
-protocol-parsing or object-oriented, but it is the biggest single item in this file.
-
-Best attempted after the analysis snapshot exists, since type state is per-address data that
-wants the same persistence.
+`redbg type` defines structs, typedefs and prototypes (`redbg_model::types`), lays them out
+with C alignment rules, persists them and their applications in the session, and overlays a
+struct on an address reading each field's live value (`redbg type at`). `redbg type sig` binds a prototype to a function and shows it with the pseudocode, and
+`redbg type trace` follows a register naming the struct fields it touches. Still to come:
+nested-struct descent in the overlay, re-basing the trace through pointer arithmetic
+(`add rdi, 0x68` currently ends it), and following the type across branches, which needs
+CFG-aware dataflow rather than the straight-line walk redbg has.
 
 ### Patching: writing it to disk
 
@@ -344,43 +388,69 @@ copy; make the patched state visible in the listing rather than silently alterin
 shown; and keep the original bytes recoverable. Needs an assembler (`keystone`, or Capstone's
 counterpart) and a patch set persisted with the session.
 
-### IDA as a decompiler provider
+### IDA as a decompiler provider — **done**
 
-Ghidra is the only decompiler wired up. The seam for a second one already exists and already
-names this one: `Decompiler` is three methods, `provider_by_name` has an `ida` arm that
-errors by name, the settings picker lists it, and everything downstream — the JSONL
-contract, the session cache keyed by provider and version, the line↔address map, the
-`FUN_`→`sub_` rewriting, the Law 9 refusal — is provider-agnostic already.
+Built and driven on IDA Professional 9.1. `redbg decompile --provider ida`, `external.decompiler
+= "ida"`, and Settings → Decompiler all reach it, and `redbg doctor` reports the installation
+it found. What the provider knows about IDA was measured with
+`crates/redbg-extern/scripts/RedbgProbe.py` rather than read out of the documentation, and the
+answers are worth keeping because none of them is what the documentation suggests:
 
-So the work is about **150 lines of Rust and 80 of IDAPython**: a `RedbgExport.py` mirroring
-`RedbgExport.java` (walk `idautils.Functions()`, `ida_hexrays.decompile(ea)`, emit the same
-JSON lines), plus discovery and a provider impl. Half a day to a day.
+- **`-A -S` alone is not headless.** `idat` drives a TVision text UI and refuses to start with
+  redirected stdio unless `TVHEADLESS=1` is set; given a terminal it reads it directly, which
+  from the TUI means eating the user's keystrokes. The provider sets the variable and gives
+  the child a null stdin.
+- **Script arguments arrive in `idc.ARGV`, not `sys.argv`**, and IDA splits the value of `-S`
+  on spaces itself — a path with a space in it is silently truncated. The provider runs `idat`
+  with its working directory set to the session's and passes bare names it chose.
+- **`-c` is what avoids the "database already exists" prompt** that `-A` does not answer.
+- **The line↔address route is the anchor tags, not `get_line_item`.** Of the three candidates,
+  `get_line_item` mapped 18 of 42 lines on a sample function, `get_eamap` and `get_boundaries`
+  are keyed by ctree item rather than by line, and reading every `COLOR_ADDR` anchor in the
+  line and resolving it through `cfunc.treeitems` mapped 34. Braces and blank lines carry
+  their enclosing block's address and are dropped, or `{` highlights for the first instruction
+  of every function.
+- **IDA 9 dropped the 32/64 split**: there is one `idat`, not `idat64`. Discovery prefers
+  `idat64` where both exist, because before 9 the plain one addresses 32-bit databases only.
 
-**What blocks it is a licence, not the code.** Driving IDA the way redbg drives Ghidra needs:
+The licence constraints stand: `idat` and IDAPython ship with IDA **Pro** only, and Hex-Rays
+is licensed separately and per architecture — the script reports that refusal as such rather
+than as an empty result, so "no pseudocode" and "no licence for this architecture" read
+differently.
 
-- a headless binary — `idat`/`idat64`, which ships with IDA **Pro**. Free and Home have only
-  the GUI `ida`/`ida64`;
-- IDAPython — absent from IDA Free entirely;
-- a Hex-Rays licence for the architecture in question. Hex-Rays is a separate product from
-  IDA and is licensed per architecture, so `hexx64` alone means x86-64 pseudocode and nothing
-  for ARM64.
+### Language-runtime metadata — **Go and Rust done**
 
-Anyone building this should run `crates/redbg-extern/scripts/RedbgProbe.py` first on a
-machine with IDA Pro:
+`redbg runtime` detects C/C++/ObjC/Swift/Go/Rust, walks ObjC classes to their methods, and
+recovers Swift `Module.Type` names (`redbg_analysis::runtime`).
 
-```sh
-idat64 -A -S"RedbgProbe.py /tmp/redbg-probe.txt" -L/tmp/ida.log <binary>
-```
+Go (`redbg_analysis::golang`) reads all four `pclntab` layouts (1.2, 1.16, 1.18, 1.20+) for
+names, extents and `file:line`, falling back to the text section when an externally linked
+Mach-O leaves `textStart` unrelocated; the names are merged into the image's symbol table as
+`Provenance::Pclntab`, so a stripped Go binary resolves `main.main` and lists no `sub_*` at
+all. Type and interface tables are found by validating what candidate addresses point at
+rather than by a table of per-version `moduledata` field offsets, which change every release.
+Goroutine bodies come from the `runtime.newproc` call sites (`Document::goroutines`).
 
-It answers the questions documentation cannot: whether `-A -S` really runs headless, what
-`decompile()` raises and on which functions, and which of the several line→address routes
-Hex-Rays offers actually works in that version. `get_line_item`, `get_eamap` and
-`get_boundaries` all exist and which one to use varies; Ghidra's equivalent is one tidy
-`ClangLine` walk and IDA's is not.
+Rust (`redbg_analysis::rustlang`) reads the `core::panic::Location` table for source
+`file:line:column`, attributes each site to its function through the reference graph, and
+derives the crate-and-version inventory from the paths — an SBOM from a stripped binary.
+Trait vtables are reported as candidates.
 
-Write the provider against the probe's output rather than against the documentation. The
-Rust half can be built and tested anywhere with a stub that emits the expected JSON lines —
-it is the IDAPython half that has to be run to be believed.
+Follow-ups: decode dyld **chained fixups** so ObjC struct-walking works on recent binaries
+(today it degrades to names when pointers are encoded); full Swift reflection (`__swift5_*`)
+parsing for field types; Go closures passed to `runtime.newproc` need dataflow to resolve, so
+only statically built function values are reported today.
+
+### Analysis manifest and the command registry — **done**
+
+`redbg manifest` writes the reproducibility record (binary hash, tool versions, parameters,
+resolved decompiler). `redbg commands` and `redbg_engine::registry` are the single command
+catalogue, with CLI/registry parity enforced by test and a TUI `:` palette reading the same
+source.
+Generic palette execution is **done**: every command declares its arguments, the palette
+prompts for them, and one engine-side executor runs it and shows the result. The remaining step
+is the deeper unification — having the *CLI* dispatch through the same executor instead of its
+own handlers, so there is one implementation rather than two that a test keeps in agreement.
 
 ### Call graph export
 

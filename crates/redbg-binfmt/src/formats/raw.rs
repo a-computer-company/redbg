@@ -11,6 +11,7 @@ use crate::mmap::MappedFile;
 
 pub fn load(file: MappedFile, options: RawOptions) -> Result<LoadedImage> {
     let len = file.len();
+    let scanned = crate::headers::magic_scan(file.bytes());
     // With no headers there is nothing to say which bytes are code, so the whole blob is
     // mapped `rwx` and the user decides. Claiming to know more would be a guess dressed up
     // as a fact.
@@ -44,6 +45,8 @@ pub fn load(file: MappedFile, options: RawOptions) -> Result<LoadedImage> {
         sections,
         segments: vec![segment("raw", &entry)],
         symbols: Vec::new(),
+        // No container, so the only question left is what the bytes themselves look like.
+        headers: vec![scanned],
         // Headerless bytes declare nothing about themselves.
         function_starts: Vec::new(),
         slices: Vec::new(),
@@ -53,6 +56,7 @@ pub fn load(file: MappedFile, options: RawOptions) -> Result<LoadedImage> {
             "opened as raw {} at base {}; no headers, so code and data are indistinguishable",
             options.arch, options.base
         )],
+        fixups: crate::fixups::ChainedFixups::default(),
     }))
 }
 

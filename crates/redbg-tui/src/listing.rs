@@ -66,6 +66,12 @@ pub struct Listing {
     pub show_xrefs: bool,
 }
 
+impl Default for Listing {
+    fn default() -> Self {
+        Self::new(Va::ZERO)
+    }
+}
+
 impl Listing {
     pub const fn new(cursor: Va) -> Self {
         Self {
@@ -88,22 +94,34 @@ impl Listing {
             || doc.is_label(va)
     }
 
-    fn xref_count(va: Va, doc: &Document) -> usize {
-        doc.references(va, MAX_XREF_LINES).len()
+    fn xref_count(va: Va, doc: &Document) -> (usize, usize) {
+        let (shown, hidden) = doc.references_capped(va, MAX_XREF_LINES);
+        (shown.len(), hidden)
     }
 
     /// How many lines this row renders: its leading cross-references, its header, its body.
     fn row_height(va: Va, doc: &Document) -> usize {
-        let refs = Self::xref_count(va, doc);
+        let (refs, hidden) = Self::xref_count(va, doc);
         // The last reference rides on the header or body line rather than taking one of
-        // its own, so only the others add height.
-        refs.saturating_sub(1) + usize::from(Self::has_header(va, doc)) + 1
+        // its own, so only the others add height. The overflow notice, when there is one,
+        // takes a line of its own above them.
+        refs.saturating_sub(1)
+            + usize::from(hidden > 0)
+            + usize::from(Self::has_header(va, doc))
+            + 1
     }
 
     /// Which part of a row the line at `offset` within it belongs to.
     fn part_at_offset(va: Va, doc: &Document, offset: usize) -> Part {
-        let refs = Self::xref_count(va, doc);
+        let (refs, hidden) = Self::xref_count(va, doc);
+        // The overflow notice sits above the references and is not one of them, so the
+        // cursor lands on the first real reference when it is there.
+        let notice = usize::from(hidden > 0);
         let leading = refs.saturating_sub(1);
+        if offset < notice {
+            return Part::Xref(0);
+        }
+        let offset = offset - notice;
         if offset < leading {
             return Part::Xref(offset);
         }
@@ -115,18 +133,20 @@ impl Listing {
 
     /// How far into its own row the cursor sits, in lines.
     fn part_offset(&self, doc: &Document) -> usize {
-        let refs = Self::xref_count(self.cursor, doc);
+        let (refs, hidden) = Self::xref_count(self.cursor, doc);
+        let notice = usize::from(hidden > 0);
         let leading = refs.saturating_sub(1);
         let header = usize::from(Self::has_header(self.cursor, doc));
-        match self.part {
-            // The last reference shares a line with the header, or with the body when
-            // there is no header.
-            Part::Xref(i) if i + 1 == refs => leading,
-            Part::Xref(i) => i.min(leading),
-            Part::Header => leading,
-            // An operand is drawn on the body line, so it occupies the body's line.
-            Part::Body | Part::Operand(_) => leading + header,
-        }
+        notice
+            + match self.part {
+                // The last reference shares a line with the header, or with the body when
+                // there is no header.
+                Part::Xref(i) if i + 1 == refs => leading,
+                Part::Xref(i) => i.min(leading),
+                Part::Header => leading,
+                // An operand is drawn on the body line, so it occupies the body's line.
+                Part::Body | Part::Operand(_) => leading + header,
+            }
     }
 
     /// Move `delta` lines.
@@ -147,7 +167,7 @@ impl Listing {
     fn move_down(&mut self, doc: &Document) -> bool {
         match self.part {
             // Inside the cross-reference stack, up and down stay inside it; `←` leaves.
-            Part::Xref(i) if i + 1 < Self::xref_count(self.cursor, doc) => {
+            Part::Xref(i) if i + 1 < Self::xref_count(self.cursor, doc).0 => {
                 self.part = Part::Xref(i + 1);
                 true
             }
@@ -332,7 +352,7 @@ impl Listing {
     /// on — so `→` then `↑` walks away from the instruction rather than jumping to the far
     /// end of the stack and working back.
     pub fn enter_xrefs(&mut self, doc: &Document) -> bool {
-        let count = Self::xref_count(self.cursor, doc);
+        let count = Self::xref_count(self.cursor, doc).0;
         if count == 0 {
             return false;
         }
@@ -546,14 +566,20 @@ impl Listing {
         doc: &mut Document,
         theme: &Theme,
     ) -> (Vec<Line<'static>>, Option<Va>) {
-        let refs: Vec<Reference> = if self.show_xrefs {
-            doc.references(va, MAX_XREF_LINES)
+        let (refs, hidden) = if self.show_xrefs {
+            doc.references_capped(va, MAX_XREF_LINES)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
         let on_this_row = va == self.cursor;
-        let mut lines = Vec::with_capacity(refs.len() + 2);
+        let mut lines = Vec::with_capacity(refs.len() + 3);
 
+        // Say what was left out. A capped list that looks complete is the kind of quiet
+        // wrongness that makes a reverse engineer draw the wrong conclusion about how widely
+        // a function is used.
+        if hidden > 0 {
+            lines.push(self.xref_line(&format!("… {hidden} more"), false, Direction::In, theme));
+        }
         for (i, r) in refs.iter().enumerate().take(refs.len().saturating_sub(1)) {
             let selected = on_this_row && self.part == Part::Xref(i);
             lines.push(self.xref_line(&Self::xref_text(r, doc), selected, r.direction, theme));
@@ -695,11 +721,9 @@ impl Listing {
                     Style::default().fg(theme.jump),
                 ),
             }
-        } else if let Some(name) = renamed {
-            // A rename gives an address a header even where redbg had nothing to say.
-            (format!("{name}:"), named_style)
         } else {
-            return None;
+            // A rename gives an address a header even where redbg had nothing to say.
+            (format!("{}:", renamed?), named_style)
         };
 
         let mut spans = vec![
@@ -1022,6 +1046,45 @@ fn last_number(piece: &str) -> Option<(usize, usize, i64)> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The cap has to announce itself. A function with two hundred callers rendered as
+    /// thirty-two, with nothing to say so, reads as a function with thirty-two callers.
+    #[test]
+    fn a_capped_reference_stack_says_how_many_it_left_out() {
+        let Some(mut doc) = document("macho-arm64") else {
+            return;
+        };
+        let Some(busiest) = doc
+            .functions()
+            .iter()
+            .max_by_key(|f| doc.reference_count(f.va))
+            .map(|f| f.va)
+        else {
+            return;
+        };
+        let (shown, hidden) = doc.references_capped(busiest, MAX_XREF_LINES);
+        let listing = Listing::new(busiest);
+        let (lines, _) = listing.build_row(busiest, &mut doc, &Theme::dark());
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+
+        if hidden == 0 {
+            assert!(
+                !text.iter().any(|l| l.contains("more")),
+                "nothing was hidden, so nothing should claim otherwise"
+            );
+            // The fixture is small; prove the mechanism with a limit it does exceed.
+            let (_, hidden_at_one) = doc.references_capped(busiest, 1);
+            assert_eq!(hidden_at_one, shown.len().saturating_sub(1));
+            return;
+        }
+        assert!(
+            text.iter().any(|l| l.contains(&format!("{hidden} more"))),
+            "no overflow notice in {text:?}"
+        );
+    }
 
     #[test]
     fn operands_split_where_a_reader_would_point() {

@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crossterm::{
     ExecutableCommand,
     cursor::{Hide, Show},
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    },
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 
@@ -21,6 +24,7 @@ use crossterm::{
 /// holding the guard is being unwound.
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
+static KEYS_DISAMBIGUATED: AtomicBool = AtomicBool::new(false);
 
 /// Puts the terminal into TUI mode and restores it on drop.
 #[derive(Debug)]
@@ -39,6 +43,21 @@ impl TerminalGuard {
         out.execute(EnterAlternateScreen)?;
         out.execute(EnableBracketedPaste)?;
         out.execute(Hide)?;
+        // Without this a terminal reports Ctrl-3 as plain `3`, and the shortcut that goes
+        // to the third open binary silently selects a side tab instead.
+        //
+        // Sent rather than negotiated: asking whether the terminal supports it means
+        // waiting for a reply, and a terminal that never answers costs two seconds of
+        // startup every time. One that does not understand the sequence ignores it, and
+        // the bindings keep an Alt spelling for exactly that case.
+        if out
+            .execute(PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            ))
+            .is_ok()
+        {
+            KEYS_DISAMBIGUATED.store(true, Ordering::SeqCst);
+        }
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         if mouse {
             set_mouse_capture(true)?;
@@ -58,7 +77,11 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Turn mouse capture on or off (bound to `F12` in the default keymap).
+/// Turn mouse capture on or off.
+///
+/// Worth a runtime switch rather than a config-file-only setting: capture takes the
+/// terminal's own click-and-drag selection away, and "I need to copy this address" is a
+/// thing that happens mid-session. The Display tab of the settings dialog flips it.
 pub fn set_mouse_capture(on: bool) -> io::Result<()> {
     let mut out = io::stdout();
     if on {
@@ -86,6 +109,9 @@ pub fn restore() {
     let mut out = io::stdout();
     if MOUSE_CAPTURED.swap(false, Ordering::SeqCst) {
         let _ = out.execute(DisableMouseCapture);
+    }
+    if KEYS_DISAMBIGUATED.swap(false, Ordering::SeqCst) {
+        let _ = out.execute(PopKeyboardEnhancementFlags);
     }
     let _ = out.execute(DisableBracketedPaste);
     let _ = out.execute(Show);

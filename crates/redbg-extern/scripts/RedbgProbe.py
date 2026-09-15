@@ -1,14 +1,14 @@
 # Probe IDA for what a redbg decompiler provider needs to know.
 #
-# Run once on a machine with IDA Pro and a Hex-Rays licence, then hand the output back:
+# The provider in `decompiler.rs` was written against this on IDA Professional 9.1; run it
+# again on another version or another architecture before trusting it there:
 #
-#   idat64 -A -S"RedbgProbe.py /tmp/redbg-probe.txt" -L/tmp/ida.log <some-binary>
-#   ida64  -A -S"RedbgProbe.py /tmp/redbg-probe.txt" -L/tmp/ida.log <some-binary>
+#   TVHEADLESS=1 idat -c -A -S"RedbgProbe.py /tmp/redbg-probe.txt" -L/tmp/ida.log <some-binary>
 #
-# It answers the questions that cannot be answered from documentation: whether `-A -S` really
-# runs headless, what `decompile()` raises and on which functions, and which of the several
-# line->address routes Hex-Rays offers actually works in this version. Nothing is written
-# except the report.
+# `TVHEADLESS` is not optional: without it IDA's text UI refuses to start with redirected
+# stdio, and with a terminal it reads the terminal. It answers what documentation cannot:
+# what `decompile()` raises and on which functions, and which of the several line->address
+# routes Hex-Rays offers actually works in this version. Nothing is written except the report.
 
 import traceback
 
@@ -20,11 +20,11 @@ def note(label, value):
 
 
 def main():
-    import ida_auto, ida_funcs, ida_ida, ida_kernwin, ida_pro, idaapi, idautils
+    import ida_auto, ida_funcs, ida_ida, ida_kernwin, ida_lines, ida_nalt, idaapi, idautils
 
     note("ida version", idaapi.get_kernel_version())
     note("batch mode", ida_kernwin.cvar.batch)
-    note("input file", ida_ida.inf_get_input_file_path())
+    note("input file", ida_nalt.get_input_file_path())
     note("min ea", hex(ida_ida.inf_get_min_ea()))
 
     ida_auto.auto_wait()
@@ -73,7 +73,7 @@ def main():
     try:
         lines = cfunc.get_pseudocode()
         note("get_pseudocode lines", len(lines))
-        text = ida_hexrays.tag_remove(lines[0].line) if len(lines) else ""
+        text = ida_lines.tag_remove(lines[0].line) if len(lines) else ""
         note("first line", repr(text))
     except Exception:
         note("get_pseudocode", "FAILED\n%s" % traceback.format_exc())
@@ -92,6 +92,33 @@ def main():
     except Exception:
         note("get_line_item", "FAILED\n%s" % traceback.format_exc())
 
+    # Route 3: every COLOR_ADDR anchor on the line, resolved through the ctree item table.
+    # This is the one the provider uses, because on 9.1 it maps nearly twice as many lines
+    # as route 2 does.
+    try:
+        tag = ida_lines.SCOLOR_ON + chr(ida_lines.COLOR_ADDR)
+        mapped = 0
+        for line in cfunc.get_pseudocode():
+            text, at, found = line.line, 0, set()
+            while True:
+                at = text.find(tag, at)
+                if at < 0:
+                    break
+                start = at + len(tag)
+                at = start + ida_lines.COLOR_ADDR_SIZE
+                anchor = ida_hexrays.ctree_anchor_t()
+                anchor.value = int(text[start:at], 16)
+                if not anchor.is_citem_anchor():
+                    continue
+                index = anchor.get_index()
+                if 0 <= index < len(cfunc.treeitems):
+                    if cfunc.treeitems[index].ea != idaapi.BADADDR:
+                        found.add(cfunc.treeitems[index].ea)
+            mapped += 1 if found else 0
+        note("anchor tags mapped", "%d of %d" % (mapped, len(cfunc.get_pseudocode())))
+    except Exception:
+        note("anchor tags", "FAILED\n%s" % traceback.format_exc())
+
     try:
         eamap = cfunc.get_eamap()
         note("get_eamap entries", len(eamap))
@@ -109,18 +136,19 @@ def main():
     for i, line in enumerate(cfunc.get_pseudocode()):
         if i >= 30:
             break
-        OUT.append(ida_hexrays.tag_remove(line.line))
+        OUT.append(ida_lines.tag_remove(line.line))
 
 
 if __name__ == "__main__":
-    import sys
+    # Script arguments arrive here, not in `sys.argv`, and IDA splits this value on spaces.
+    import idc
 
     try:
         main()
     except Exception:
         OUT.append("PROBE FAILED\n%s" % traceback.format_exc())
     report = "\n".join(OUT) + "\n"
-    target = sys.argv[1] if len(sys.argv) > 1 else "/tmp/redbg-probe.txt"
+    target = idc.ARGV[1] if len(idc.ARGV) > 1 else "/tmp/redbg-probe.txt"
     with open(target, "w") as f:
         f.write(report)
     print(report)

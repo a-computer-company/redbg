@@ -136,7 +136,8 @@ impl CarveDialog {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" binwalk ")
-            .border_style(theme.border(true));
+            .border_style(theme.border(true))
+            .style(Style::default().bg(theme.bg));
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
 

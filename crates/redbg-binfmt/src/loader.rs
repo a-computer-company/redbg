@@ -1,8 +1,8 @@
 //! The loaded image: what every other crate sees instead of a file format.
 
 use redbg_model::{
-    AddrRange, Arch, BinFormat, Endian, ErrorCode, FileOffset, MemorySource, RedbgError, Region,
-    Result, Section, Segment, Slice, Symbol, Va,
+    AddrRange, Arch, BinFormat, Endian, ErrorCode, FileOffset, HeaderGroup, MemorySource,
+    RedbgError, Region, Result, Section, Segment, Slice, Symbol, Va,
 };
 use std::borrow::Cow;
 use std::path::Path;
@@ -50,6 +50,8 @@ pub struct LoadedImage {
     pub sections: Vec<Section>,
     pub segments: Vec<Segment>,
     pub symbols: Vec<Symbol>,
+    /// The file's own headers, decoded to text, plus what a signature scan found in it.
+    pub headers: Vec<HeaderGroup>,
     /// Exact function addresses declared by the format, where it declares them.
     ///
     /// Mach-O's `LC_FUNCTION_STARTS` survives stripping, so this is often the only ground
@@ -63,12 +65,28 @@ pub struct LoadedImage {
     /// binary that parsed "with reservations" is exactly the kind a reverse engineer wants
     /// to know about.
     pub warnings: Vec<String>,
+    /// How `__DATA` pointers are encoded, when they are not plain addresses.
+    fixups: crate::fixups::ChainedFixups,
     /// Bytes the user has changed, laid over the file on every read.
     ///
     /// Inside the image rather than beside it. A patch that only some readers saw would
     /// put the listing, the analysis and whatever gets written to disk on three different
     /// versions of the same binary.
     patches: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+
+/// Canonical symbol order: defined symbols by address, then imports by name.
+///
+/// Imports have no meaningful address — they are resolved at load time — so leaving them
+/// interleaved puts a wall of zero-address entries at the top of every symbol list, which is
+/// exactly where the useful ones should be.
+fn sort_symbols(symbols: &mut [Symbol]) {
+    symbols.sort_by(|a, b| {
+        a.is_import
+            .cmp(&b.is_import)
+            .then(a.va.raw().cmp(&b.va.raw()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 impl LoadedImage {
@@ -109,25 +127,33 @@ impl LoadedImage {
             sections,
             segments,
             symbols,
+            headers,
             function_starts,
             slices,
             slice_offset,
             entries,
             warnings,
+            fixups,
         } = parts;
         let map = AddressMap::new(entries);
 
-        // Canonical symbol order: defined symbols by address, then imports by name.
-        // Imports have no meaningful address — they are resolved at load time — so leaving
-        // them interleaved puts a wall of zero-address entries at the top of every symbol
-        // list, which is exactly where the useful ones should be.
+        // A header field that names a file offset only becomes navigable once there is an
+        // address map to translate it: a signature found at 0x30ed60 is a place in the
+        // listing, not just a number, whenever the loader maps those bytes.
+        let mut headers = headers;
+        for group in &mut headers {
+            group.va = group.file_off.and_then(|off| map.file_to_va(off));
+            for field in &mut group.fields {
+                if field.va.is_none()
+                    && let Some(off) = field.file_off
+                {
+                    field.va = map.file_to_va(off);
+                }
+            }
+        }
+
         let mut symbols = symbols;
-        symbols.sort_by(|a, b| {
-            a.is_import
-                .cmp(&b.is_import)
-                .then(a.va.raw().cmp(&b.va.raw()))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        sort_symbols(&mut symbols);
 
         Self {
             file,
@@ -141,11 +167,71 @@ impl LoadedImage {
             sections,
             segments,
             symbols,
+            headers,
             function_starts,
             slices,
             slice_offset,
             warnings,
+            fixups,
             patches: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Add symbols recovered after loading — from a language runtime's own tables, say.
+    ///
+    /// A symbol the file already declares at an address wins: two names for one function is
+    /// a disagreement, and the symbol table is the one other tools will have read too. The
+    /// canonical order is restored afterwards, because everything else assumes it.
+    pub fn add_symbols(&mut self, extra: Vec<Symbol>) {
+        let taken: std::collections::BTreeSet<u64> = self
+            .symbols
+            .iter()
+            .filter(|s| !s.is_import)
+            .map(|s| s.va.raw())
+            .collect();
+        self.symbols
+            .extend(extra.into_iter().filter(|s| !taken.contains(&s.va.raw())));
+        sort_symbols(&mut self.symbols);
+    }
+
+    /// Follow a pointer stored at `va`, decoding a chained fixup if that is what is there.
+    ///
+    /// On a modern Mach-O the word in a `__DATA` pointer slot is a packed chain entry, not an
+    /// address; reading it raw yields a number that points nowhere. This returns the address
+    /// the slot will hold once loaded, or `None` when the slot is an import (whose address
+    /// the loader chooses) or when nothing is mapped there.
+    pub fn resolve_pointer(&self, va: Va) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        if self.read(va, &mut buf).ok()? < 8 {
+            return None;
+        }
+        let raw = match self.endian {
+            Endian::Little => u64::from_le_bytes(buf),
+            Endian::Big => u64::from_be_bytes(buf),
+        };
+        match self.fixups.decode(va.raw(), raw) {
+            Some(crate::fixups::Fixup::Rebase(target)) => Some(target),
+            // An import has no address in the file; the caller should treat it as unknown
+            // rather than following a loader-chosen value that is not there yet.
+            Some(crate::fixups::Fixup::Bind { .. }) => None,
+            // No fixups cover this address: the word is an ordinary pointer.
+            None => Some(raw),
+        }
+    }
+
+    /// The import a pointer slot binds to, when it binds to one.
+    pub fn pointer_import(&self, va: Va) -> Option<String> {
+        let mut buf = [0u8; 8];
+        if self.read(va, &mut buf).ok()? < 8 {
+            return None;
+        }
+        let raw = match self.endian {
+            Endian::Little => u64::from_le_bytes(buf),
+            Endian::Big => u64::from_be_bytes(buf),
+        };
+        match self.fixups.decode(va.raw(), raw) {
+            Some(crate::fixups::Fixup::Bind { name, .. }) => name,
+            _ => None,
         }
     }
 
@@ -236,11 +322,15 @@ pub(crate) struct ImageParts {
     pub sections: Vec<Section>,
     pub segments: Vec<Segment>,
     pub symbols: Vec<Symbol>,
+    pub headers: Vec<HeaderGroup>,
     pub function_starts: Vec<Va>,
     pub slices: Vec<Slice>,
     pub slice_offset: FileOffset,
     pub entries: Vec<MapEntry>,
     pub warnings: Vec<String>,
+    /// Chained-fixup encoding, for images whose `__DATA` pointers are packed chain entries
+    /// rather than plain addresses. Empty for every other format.
+    pub fixups: crate::fixups::ChainedFixups,
 }
 
 impl LoadedImage {
