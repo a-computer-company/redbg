@@ -234,6 +234,18 @@ impl SessionDb {
         Ok(())
     }
 
+    /// Drop everything a tool produced, keeping everything a person did.
+    ///
+    /// Marks and types are work someone did by hand and are not reproducible; cached
+    /// pseudocode and carve results are a record of what a tool said and can be produced
+    /// again. Re-analysing means the second kind goes and the first kind stays.
+    pub fn clear_derived(&self) -> Result<()> {
+        self.conn
+            .execute_batch("DELETE FROM pseudocode; DELETE FROM carve;")
+            .map_err(|e| db_err("clearing the derived caches", &e))?;
+        Ok(())
+    }
+
     pub fn delete_mark(&self, va: Va, kind: MarkKind) -> Result<()> {
         self.conn
             .execute(

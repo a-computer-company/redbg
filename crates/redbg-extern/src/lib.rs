@@ -10,5 +10,7 @@ pub mod discover;
 
 pub use assemble::{Assembler, parse_hex};
 pub use carve::{Binwalk, Finding};
-pub use decompiler::{CodeLine, Decompilation, Decompiled, Decompiler, Ghidra, Ida};
+pub use decompiler::{
+    CodeLine, Decompilation, Decompiled, Decompiler, Ghidra, Ida, Plan, Produced,
+};
 pub use discover::{Tool, ToolStatus, find_binaryninja, find_ghidra, find_ida, survey, which};

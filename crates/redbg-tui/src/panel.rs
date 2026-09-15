@@ -3,6 +3,8 @@
 //! Tabs are selected with the number keys, never with `Tab` — `Tab` belongs to the listing,
 //! where it walks the cross-references of the current line.
 
+use std::fmt::Write as _;
+
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -209,6 +211,24 @@ impl Row {
     }
 }
 
+/// What a filter left of one of the long lists, kept between frames.
+///
+/// Testing a hundred thousand strings against a query is cheap once and ruinous sixty
+/// times a second, so the result is held until something it was derived from moves. The
+/// entries are indices into the tab's own list, so the rows themselves are still only built
+/// for the part of the window on screen.
+#[derive(Clone, Debug)]
+struct Narrowed {
+    tab: usize,
+    text: String,
+    /// List length, column width and marks revision: everything the keys were built from.
+    stamp: (usize, usize, u64),
+    kept: Vec<u32>,
+    /// A query that would not parse, reported on the row instead of thrown away — half
+    /// typed `re:[` is the normal state of a filter being typed.
+    error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Panel {
     tab: usize,
@@ -264,6 +284,8 @@ pub struct Panel {
     filtered_len: usize,
     filtered_addr: Option<Va>,
     filtered_action: RowAction,
+    /// What the filter left of the long list on show, cached across frames.
+    narrowed: Option<Narrowed>,
     /// Rows visible last frame, so paging can move by a screen.
     pub rows: u16,
 }
@@ -291,6 +313,7 @@ impl Panel {
             filtered_len: 0,
             filtered_addr: None,
             filtered_action: RowAction::None,
+            narrowed: None,
             rows: 20,
         }
     }
@@ -526,7 +549,7 @@ impl Panel {
         cursor: Va,
         view: &PanelView<'_>,
     ) {
-        let (theme, focused, decomp) = (view.theme, view.focused, view.decomp);
+        let (theme, focused) = (view.theme, view.focused);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(theme.border(focused));
@@ -579,26 +602,40 @@ impl Panel {
 
         self.highlight_row = None;
         let flex = self.tab().flex_width(self.width);
-        let rows = match self.tab() {
-            Tab::Functions => Self::function_rows(doc, theme, flex),
-            Tab::Strings => Self::string_rows(doc, theme, flex),
-            Tab::Image => self.image_rows(doc, theme),
-            Tab::Bytes => self.byte_rows(doc, cursor, theme),
-            Tab::Marks => Self::mark_rows(doc, theme, flex),
-            Tab::Pseudocode => {
-                self.pseudocode_rows(doc, cursor, theme, decomp, focused, view.xref_focus)
+        let height = usize::from(body.height).max(1);
+
+        // The long views are windowed: only the rows the body can show are built, so a Go
+        // binary's hundred thousand strings, or the hex view's four thousand rows, cost one
+        // screen of work per frame rather than the whole list. The short ones are built
+        // whole, because their builders also record the per-row state the pane reads back.
+        let (rows, start) = match self.tab() {
+            Tab::Functions | Tab::Strings | Tab::Marks => {
+                self.list_window(doc, theme, flex, height)
+            }
+            Tab::Bytes => self.byte_rows(doc, cursor, theme, height),
+            _ => {
+                let rows = match self.tab() {
+                    Tab::Image => self.image_rows(doc, theme),
+                    _ => self.pseudocode_rows(doc, cursor, view),
+                };
+                // Narrowing happens after the rows are built rather than inside each
+                // builder: one rule, applied the same way to every tab, and a row that
+                // survives still carries the address it had before.
+                let rows = self.apply_filter(rows, theme);
+                if !self.filter().is_empty() {
+                    // Filtering reorders the rows, so the builder's row number no longer
+                    // means anything; the ordinary "selected row of what is left" takes
+                    // over.
+                    self.highlight_row = None;
+                }
+                let anchor = self.highlight_row.unwrap_or_else(|| self.selected());
+                let start = anchor
+                    .saturating_sub(height / 2)
+                    .min(rows.len().saturating_sub(height.min(rows.len())));
+                let shown = rows.into_iter().skip(start).take(height).collect();
+                (shown, start)
             }
         };
-
-        // Narrowing happens after the rows are built rather than inside each builder: one
-        // rule, applied the same way to every tab, and a row that survives still carries
-        // the address it had before.
-        let rows = self.apply_filter(rows, theme);
-        if !self.filter().is_empty() {
-            // Filtering reorders the rows, so the builder's row number no longer means
-            // anything; the ordinary "selected row of what is left" takes over.
-            self.highlight_row = None;
-        }
 
         // An empty list renders one explanatory line, which is not a row to select.
         let selects = self.count(doc, cursor) > 0;
@@ -606,18 +643,12 @@ impl Panel {
         // reference rows above the signature push the two apart, and the builder says
         // which row it meant.
         let anchor = self.highlight_row.unwrap_or_else(|| self.selected());
-        let height = usize::from(body.height).max(1);
-        let start = anchor
-            .saturating_sub(height / 2)
-            .min(rows.len().saturating_sub(height.min(rows.len())));
         let lines: Vec<Line> = rows
             .into_iter()
             .enumerate()
-            .skip(start)
-            .take(height)
             .map(|(i, row)| {
                 let mut line = Line::from(row.spans);
-                if i == anchor && selects {
+                if i + start == anchor && selects {
                     line = line.style(Style::default().bg(theme.cursor_bg));
                 }
                 line
@@ -704,15 +735,43 @@ impl Panel {
         }]
     }
 
-    /// Functions, with the incoming/outgoing reference counts that make the list scannable.
-    fn function_rows(doc: &Document, theme: &Theme, flex: usize) -> Vec<Row> {
-        let funcs = doc.functions();
-        if funcs.is_empty() {
-            return Self::empty(theme, "no functions found");
+    /// How many entries the long list on show holds.
+    fn list_len(tab: Tab, doc: &Document) -> usize {
+        match tab {
+            Tab::Functions => doc.functions().len(),
+            Tab::Strings => doc.strings().len(),
+            _ => doc.marks().len(),
         }
-        funcs
-            .iter()
-            .map(|f| {
+    }
+
+    /// What the list would say if nothing is in it.
+    const fn list_empty_text(tab: Tab) -> &'static str {
+        match tab {
+            Tab::Functions => "no functions found",
+            Tab::Strings => "no strings found",
+            _ => "nothing saved yet — b bookmarks, ; comments",
+        }
+    }
+
+    /// Where entry `i` of the list on show goes.
+    fn list_addr(tab: Tab, doc: &Document, i: usize) -> Option<Va> {
+        match tab {
+            Tab::Functions => doc.functions().get(i).map(|f| f.va),
+            Tab::Strings => doc.strings().records().get(i).map(|r| r.va),
+            _ => doc.marks().all().get(i).map(|m| m.va),
+        }
+    }
+
+    /// One row of the long list on show.
+    ///
+    /// Built one at a time rather than all at once, because only the rows the body can
+    /// show are ever built. [`Self::list_key`] must say the same words this does, or a
+    /// filter would test text the row never displays.
+    fn list_row(tab: Tab, doc: &Document, theme: &Theme, flex: usize, i: usize) -> Option<Row> {
+        match tab {
+            // Functions, with the reference counts that make the list scannable.
+            Tab::Functions => {
+                let f = doc.functions().get(i)?;
                 let incoming = doc.xrefs().counts_to(f.va);
                 // A rename has to reach every pane, or one list says `sub_100000960` while
                 // the one beside it says what the user called it.
@@ -726,7 +785,7 @@ impl Panel {
                 } else {
                     Style::default().fg(theme.symbol_heuristic)
                 };
-                Row {
+                Some(Row {
                     va: Some(f.va),
                     action: RowAction::None,
                     spans: vec![
@@ -745,21 +804,14 @@ impl Panel {
                             Style::default().fg(theme.comment_auto),
                         ),
                     ],
-                }
-            })
-            .collect()
-    }
-
-    fn string_rows(doc: &Document, theme: &Theme, flex: usize) -> Vec<Row> {
-        let table = doc.strings();
-        if table.is_empty() {
-            return Self::empty(theme, "no strings found");
-        }
-        table
-            .iter()
-            .map(|(rec, text)| {
+                })
+            }
+            Tab::Strings => {
+                let table = doc.strings();
+                let rec = table.records().get(i)?;
+                let text = table.text(rec);
                 let refs = doc.xrefs().counts_to(rec.va).total();
-                Row {
+                Some(Row {
                     va: Some(rec.va),
                     action: RowAction::None,
                     spans: vec![
@@ -779,21 +831,11 @@ impl Panel {
                             Style::default().fg(theme.string_text),
                         ),
                     ],
-                }
-            })
-            .collect()
-    }
-
-    /// Bookmarks and comments together, which is the point of having one type for both.
-    fn mark_rows(doc: &Document, theme: &Theme, flex: usize) -> Vec<Row> {
-        let marks = doc.marks();
-        if marks.is_empty() {
-            return Self::empty(theme, "nothing saved yet — b bookmarks, ; comments");
-        }
-        marks
-            .all()
-            .iter()
-            .map(|m| {
+                })
+            }
+            // Bookmarks and comments together, which is the point of one type for both.
+            _ => {
+                let m = doc.marks().all().get(i)?;
                 let colour = match m.kind {
                     redbg_model::MarkKind::Bookmark => theme.bookmark,
                     redbg_model::MarkKind::Comment => theme.comment_user,
@@ -801,7 +843,7 @@ impl Panel {
                     redbg_model::MarkKind::Format => theme.arith,
                     redbg_model::MarkKind::Patch => theme.warn,
                 };
-                Row {
+                Some(Row {
                     va: Some(m.va),
                     action: RowAction::None,
                     spans: vec![
@@ -815,120 +857,283 @@ impl Panel {
                             Style::default().fg(colour),
                         ),
                     ],
-                }
+                })
+            }
+        }
+    }
+
+    /// The text of entry `i`, written into `buf` for the filter to test.
+    ///
+    /// The same words [`Self::list_row`] renders, and deliberately so — the filter narrows
+    /// what is on the screen, not some other rendering of it. It writes into a buffer the
+    /// caller reuses because narrowing a Go binary's string table allocating five times per
+    /// entry is most of what made typing into the filter box stutter.
+    fn list_key(tab: Tab, doc: &Document, flex: usize, i: usize, buf: &mut String) {
+        buf.clear();
+        match tab {
+            Tab::Functions => {
+                let Some(f) = doc.functions().get(i) else {
+                    return;
+                };
+                let name = doc.marks().name(f.va).unwrap_or(&f.name);
+                let _ = write!(
+                    buf,
+                    " {:>10} {:<flex$}{:>6} {:>4} {:>4}",
+                    format!("{:x}", f.va.raw()),
+                    truncate(name, flex),
+                    size_text(f.size),
+                    doc.xrefs().counts_to(f.va).total(),
+                    f.calls_out
+                );
+            }
+            Tab::Strings => {
+                let table = doc.strings();
+                let Some(rec) = table.records().get(i) else {
+                    return;
+                };
+                let text = table.text(rec);
+                let _ = write!(
+                    buf,
+                    " {:>10} {:>5} {:>4}  {}",
+                    format!("{:x}", rec.va.raw()),
+                    text.chars().count(),
+                    doc.xrefs().counts_to(rec.va).total(),
+                    truncate(&text.replace(['\n', '\r', '\t'], " "), flex)
+                );
+            }
+            _ => {
+                let Some(m) = doc.marks().all().get(i) else {
+                    return;
+                };
+                let _ = write!(
+                    buf,
+                    " {} {:>10} {}",
+                    m.kind.glyph(),
+                    format!("{:x}", m.va.raw()),
+                    truncate(&m.text.replace(['\n', '\r'], " "), flex)
+                );
+            }
+        }
+    }
+
+    /// The rows of a long list that the body can actually show, and where they start.
+    ///
+    /// This is the whole reason the Strings tab scrolls: everything above builds indices,
+    /// and only the last step turns `height` of them into rendered rows.
+    fn list_window(
+        &mut self,
+        doc: &Document,
+        theme: &Theme,
+        flex: usize,
+        height: usize,
+    ) -> (Vec<Row>, usize) {
+        let tab = self.tab();
+        let total = Self::list_len(tab, doc);
+        self.refresh_narrowing(doc, tab, flex, total);
+
+        let filtered = !self.filter().is_empty();
+        let (len, error) = match self.narrowed.as_ref() {
+            Some(n) => (n.kept.len(), n.error.clone()),
+            None => (total, None),
+        };
+
+        self.filtered_len = if filtered { len } else { 0 };
+        self.filtered_action = RowAction::None;
+        self.filtered_addr = self
+            .narrowed
+            .as_ref()
+            .and_then(|n| n.kept.get(self.selected()).copied())
+            .and_then(|i| Self::list_addr(tab, doc, i as usize));
+
+        if let Some(message) = error {
+            return (Self::empty(theme, &message), 0);
+        }
+        if len == 0 {
+            let text = if filtered {
+                format!("nothing matches {:?}", self.filter())
+            } else {
+                Self::list_empty_text(tab).to_string()
+            };
+            return (Self::empty(theme, &text), 0);
+        }
+
+        // Keep the selection centred the way the whole-list path did, then take the screen
+        // around it.
+        let anchor = self.selected().min(len - 1);
+        let start = anchor
+            .saturating_sub(height / 2)
+            .min(len.saturating_sub(height.min(len)));
+        let rows = (start..len.min(start.saturating_add(height)))
+            .filter_map(|row| {
+                let entry = match self.narrowed.as_ref() {
+                    Some(n) => *n.kept.get(row)? as usize,
+                    None => row,
+                };
+                Self::list_row(tab, doc, theme, flex, entry)
             })
-            .collect()
+            .collect();
+        (rows, start)
+    }
+
+    /// Re-narrow the list, but only when something it was derived from has moved.
+    fn refresh_narrowing(&mut self, doc: &Document, tab: Tab, flex: usize, total: usize) {
+        let text = self.filter();
+        if text.is_empty() {
+            self.narrowed = None;
+            return;
+        }
+        // Renames reach the Functions and Marks lists, so the marks revision belongs in the
+        // stamp alongside the length — otherwise a rename would leave a stale narrowing.
+        // The column width is in it too, since it decides where a long row is truncated and
+        // so what there is left to match.
+        let stamp = (total, flex, doc.marks().revision());
+        if self
+            .narrowed
+            .as_ref()
+            .is_some_and(|n| n.tab == self.tab && n.text == text && n.stamp == stamp)
+        {
+            return;
+        }
+
+        let text = text.to_string();
+        let (kept, error) = match redbg_engine::Query::parse(&text) {
+            Ok(query) => {
+                let mut buf = String::new();
+                let mut kept = Vec::new();
+                for i in 0..total {
+                    Self::list_key(tab, doc, flex, i, &mut buf);
+                    if query.matches(&buf) {
+                        kept.push(u32::try_from(i).unwrap_or(u32::MAX));
+                    }
+                }
+                (kept, None)
+            }
+            Err(e) => (Vec::new(), Some(format!("{text}: {}", e.message()))),
+        };
+        self.narrowed = Some(Narrowed {
+            tab: self.tab,
+            text,
+            stamp,
+            kept,
+            error,
+        });
     }
 
     /// Decompiled C for the function under the cursor.
-    fn pseudocode_rows(
-        &mut self,
-        doc: &Document,
-        cursor: Va,
-        theme: &Theme,
-        decomp: &redbg_engine::Decompilations,
-        focused: bool,
-        xref_focus: Option<(Va, usize)>,
-    ) -> Vec<Row> {
+    fn pseudocode_rows(&mut self, doc: &Document, cursor: Va, view: &PanelView<'_>) -> Vec<Row> {
         use redbg_engine::DecompState;
+        let (theme, decomp, focused) = (view.theme, view.decomp, view.focused);
+        let xref_focus = view.xref_focus;
         self.pseudo_len = 0;
         self.pseudo_selection = None;
         self.pseudo_fn = None;
         self.pseudo_xrefs = 0;
-        match decomp.state() {
+        // A run reports function by function, so "still running" and "nothing to show" are
+        // different things: the function being read is usually ready long before the rest of
+        // the binary, and waiting for the last one to finish before drawing the first is the
+        // whole ninety seconds.
+        let (provider, status, progress) = match decomp.state() {
             DecompState::Idle => {
-                Self::empty(theme, "press p to decompile with the configured tool")
+                return Self::empty(theme, "press p to decompile with the configured tool");
             }
-            // Say how long it has been going. Waiting is fine; waiting blind is not.
-            DecompState::Running { provider, seconds } => Self::empty(
-                theme,
-                &format!("{provider}: analysing… {seconds}s — Esc to carry on elsewhere"),
-            ),
             DecompState::Failed {
                 provider,
                 message,
                 hint,
-            } => Self::failure_rows(theme, &format!("{provider}: {message}"), hint.as_deref()),
+            } => {
+                return Self::failure_rows(
+                    theme,
+                    &format!("{provider}: {message}"),
+                    hint.as_deref(),
+                );
+            }
+            // Say how far it has got. Waiting is fine; waiting blind is not.
+            DecompState::Running {
+                provider,
+                done,
+                total,
+                ..
+            } => (provider, String::new(), Some((done, total))),
             DecompState::Ready {
                 provider,
                 functions,
-            } => {
-                let Some(result) = decomp.covering(cursor.raw()) else {
-                    let missing = doc.function_at(cursor).map_or_else(
-                        || "the cursor is not inside a function".to_string(),
-                        |f| format!("{} was not decompiled", f.name),
-                    );
-                    return Self::empty(
-                        theme,
-                        &format!("{provider}: {functions} functions · {missing}"),
-                    );
-                };
-                // Rewrite the decompiler's generated names into redbg's, including any
-                // rename the user has made, so the two panes agree and a name read in one
-                // can be searched for in the other.
-                let code = redbg_engine::rewrite_names(&result.code, &|addr| {
-                    doc.label_at(redbg_model::Va(addr))
-                });
-                // `selected` counts lines of C, with row 0 the heading, so it stays a
-                // 1-based line number even once reference rows are interleaved.
-                self.pseudo_len = code.lines().count().saturating_add(1);
-
-                // The references belong to the function, and to redbg's address for it
-                // rather than the decompiler's, so both panes are talking about the same
-                // entry and index the same list.
-                let fn_va = doc
-                    .function_at(redbg_model::Va(result.va))
-                    .map_or(redbg_model::Va(result.va), |f| f.va);
-                let refs = doc.references(fn_va, crate::listing::MAX_XREF_LINES);
-                self.pseudo_fn = Some(fn_va);
-                self.pseudo_xrefs = refs.len();
-
-                // Whichever pane has focus leads and the other follows. Without that rule
-                // the two would chase each other: the listing would move the highlight,
-                // which would move the listing.
-                let moved = self.pseudo_synced_at != Some(cursor);
-                self.pseudo_synced_at = Some(cursor);
-                if !focused || moved {
-                    // Including which *reference* the listing is on, so walking references
-                    // in one pane walks them in the other.
-                    self.pseudo_xref = xref_focus.filter(|(va, _)| *va == fn_va).map(|(_, i)| i);
-                    if self.pseudo_xref.is_none()
-                        && let Some(line) = result.line_for(cursor.raw())
-                    {
-                        self.set_selected(usize::try_from(line).unwrap_or(1));
-                    }
-                }
-                if self.pseudo_xref.is_some_and(|i| i >= refs.len()) {
-                    self.pseudo_xref = None;
-                }
-                if self.selected() == 0 && self.pseudo_len > 1 {
-                    self.set_selected(1); // the heading is not a line of code
-                }
-                self.pseudo_selection = match self.pseudo_xref {
-                    Some(i) => refs.get(i).map(|r| r.addr.raw()),
-                    None => u32::try_from(self.selected())
-                        .ok()
-                        .and_then(|line| result.addrs_for(line).first().copied()),
-                };
-
-                let title = doc
-                    .name_at(redbg_model::Va(result.va))
-                    .unwrap_or(&result.name);
-                let mut rows = vec![Row {
+            } => (provider, format!("{functions} functions"), None),
+        };
+        let Some(result) = decomp.covering(cursor.raw()) else {
+            // Nothing for this function yet. While a run is going that is a matter of
+            // waiting, and the bar says so on its own — a sentence would only be read once
+            // and be in the way every frame after.
+            if let Some(progress) = progress {
+                return vec![Row {
                     va: None,
                     action: RowAction::None,
-                    spans: vec![Span::styled(
-                        format!("  {title} · {provider}"),
-                        Style::default()
-                            .fg(theme.symbol)
-                            .add_modifier(Modifier::BOLD),
-                    )],
+                    spans: heading("", provider, self.width, Some(progress), theme),
                 }];
+            }
+            let missing = doc.function_at(cursor).map_or_else(
+                || "the cursor is not inside a function".to_string(),
+                |f| format!("{} was not decompiled", f.name),
+            );
+            return Self::empty(theme, &format!("{provider}: {status} · {missing}"));
+        };
+        // Rewrite the decompiler's generated names into redbg's, including any
+        // rename the user has made, so the two panes agree and a name read in one
+        // can be searched for in the other.
+        let code =
+            redbg_engine::rewrite_names(&result.code, &|addr| doc.label_at(redbg_model::Va(addr)));
+        // `selected` counts lines of C, with row 0 the heading, so it stays a
+        // 1-based line number even once reference rows are interleaved.
+        self.pseudo_len = code.lines().count().saturating_add(1);
 
-                self.code_rows(doc, &code, &refs, result, theme, &mut rows);
-                rows
+        // The references belong to the function, and to redbg's address for it
+        // rather than the decompiler's, so both panes are talking about the same
+        // entry and index the same list.
+        let fn_va = doc
+            .function_at(redbg_model::Va(result.va))
+            .map_or(redbg_model::Va(result.va), |f| f.va);
+        let refs = doc.references(fn_va, crate::listing::MAX_XREF_LINES);
+        self.pseudo_fn = Some(fn_va);
+        self.pseudo_xrefs = refs.len();
+
+        // Whichever pane has focus leads and the other follows. Without that rule
+        // the two would chase each other: the listing would move the highlight,
+        // which would move the listing.
+        let moved = self.pseudo_synced_at != Some(cursor);
+        self.pseudo_synced_at = Some(cursor);
+        if !focused || moved {
+            // Including which *reference* the listing is on, so walking references
+            // in one pane walks them in the other.
+            self.pseudo_xref = xref_focus.filter(|(va, _)| *va == fn_va).map(|(_, i)| i);
+            if self.pseudo_xref.is_none()
+                && let Some(line) = result.line_for(cursor.raw())
+            {
+                self.set_selected(usize::try_from(line).unwrap_or(1));
             }
         }
+        if self.pseudo_xref.is_some_and(|i| i >= refs.len()) {
+            self.pseudo_xref = None;
+        }
+        if self.selected() == 0 && self.pseudo_len > 1 {
+            self.set_selected(1); // the heading is not a line of code
+        }
+        self.pseudo_selection = match self.pseudo_xref {
+            Some(i) => refs.get(i).map(|r| r.addr.raw()),
+            None => u32::try_from(self.selected())
+                .ok()
+                .and_then(|line| result.addrs_for(line).first().copied()),
+        };
+
+        let title = doc
+            .name_at(redbg_model::Va(result.va))
+            .unwrap_or(&result.name);
+        let mut rows = vec![Row {
+            va: None,
+            action: RowAction::None,
+            spans: heading(title, provider, self.width, progress, theme),
+        }];
+
+        self.code_rows(doc, &code, &refs, result, theme, &mut rows);
+        rows
     }
 
     /// What went wrong, and the hint that goes with it when there is one.
@@ -1357,7 +1562,13 @@ impl Panel {
     /// How many rows the hex view can scroll through from the cursor.
     const BYTE_ROWS: usize = 4096;
 
-    fn byte_rows(&mut self, doc: &Document, cursor: Va, theme: &Theme) -> Vec<Row> {
+    fn byte_rows(
+        &mut self,
+        doc: &Document,
+        cursor: Va,
+        theme: &Theme,
+        window: usize,
+    ) -> (Vec<Row>, usize) {
         // As many bytes as the pane can hold, so a wide panel shows a wide dump.
         let per_row = Tab::byte_columns(self.width);
         self.byte_addr = None;
@@ -1370,31 +1581,39 @@ impl Panel {
         let want = readable.min(Self::BYTE_ROWS * per_row);
         let start = cursor;
         let Ok(bytes) = doc.image().read_slice(start, want) else {
-            return Self::empty(theme, "unreadable at the cursor");
+            return (Self::empty(theme, "unreadable at the cursor"), 0);
         };
         self.byte_len = bytes.len().div_ceil(per_row);
         self.byte_addr =
             Some(start.offset(u64::try_from(self.selected().saturating_mul(per_row)).unwrap_or(0)));
-        bytes
+
+        // Only the rows the body can show are formatted. The view offers four thousand of
+        // them so the selection can travel, and formatting all four thousand to display
+        // forty cost more per frame than everything else in the pane put together.
+        let first = self.selected().min(self.byte_len.saturating_sub(1));
+        let from = first
+            .saturating_sub(window / 2)
+            .min(self.byte_len.saturating_sub(window.min(self.byte_len)));
+        let rows = bytes
             .chunks(per_row)
             .enumerate()
+            .skip(from)
+            .take(window)
             .map(|(row, chunk)| {
                 let va = start.offset(u64::try_from(row * per_row).unwrap_or(0));
-                let hex = chunk
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let ascii: String = chunk
-                    .iter()
-                    .map(|b| {
-                        if b.is_ascii_graphic() {
-                            *b as char
-                        } else {
-                            '.'
-                        }
-                    })
-                    .collect();
+                let mut hex = String::with_capacity(per_row * 3);
+                let mut ascii = String::with_capacity(per_row);
+                for (i, b) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        hex.push(' ');
+                    }
+                    let _ = write!(hex, "{b:02x}");
+                    ascii.push(if b.is_ascii_graphic() {
+                        *b as char
+                    } else {
+                        '.'
+                    });
+                }
                 Row {
                     va: Some(va),
                     action: RowAction::None,
@@ -1411,8 +1630,64 @@ impl Panel {
                     ],
                 }
             })
-            .collect()
+            .collect();
+        (rows, from)
     }
+}
+
+/// The pseudocode pane's heading: what is on show, and how far the run has got.
+///
+/// The bar sits at the far right of the same line. A sentence there would be read once and
+/// then be in the way on every frame after; a bar is glanceable and says the same thing.
+fn heading(
+    title: &str,
+    provider: &str,
+    width: u16,
+    progress: Option<(usize, Option<usize>)>,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let style = Style::default()
+        .fg(theme.symbol)
+        .add_modifier(Modifier::BOLD);
+    let Some((done, total)) = progress else {
+        return vec![Span::styled(format!("  {title} · {provider}"), style)];
+    };
+    // The bar keeps its place at the right edge whatever the title is, so the text gives
+    // way rather than pushing it off the end.
+    let room = usize::from(width).saturating_sub(WORKING_BAR + 1).max(8);
+    let text = truncate(&format!("  {title} · {provider}"), room);
+    let pad = usize::from(width)
+        .saturating_sub(text.chars().count())
+        .saturating_sub(WORKING_BAR);
+    vec![
+        Span::styled(text, style),
+        Span::raw(" ".repeat(pad)),
+        working_bar(done, total, theme),
+    ]
+}
+
+/// Columns the progress bar occupies.
+const WORKING_BAR: usize = 12;
+
+/// How far a run has got, as a bar.
+///
+/// Drawn with horizontal rules rather than block shading: a bar made of `\u{2593}` is as tall as the
+/// text beside it and reads as a wall, where this reads as a rule.
+///
+/// The denominator comes from the decompiler itself, which counted the functions before it
+/// started. Until it has said so the bar is empty rather than guessed at — redbg's own
+/// function count is a different number arrived at differently, and a bar that invents a
+/// denominator is worse than one that admits it cannot fill yet.
+fn working_bar(done: usize, total: Option<usize>, theme: &Theme) -> Span<'static> {
+    let filled = match total {
+        Some(total) if total > 0 => (done * WORKING_BAR).div_ceil(total).min(WORKING_BAR),
+        _ => 0,
+    };
+    let mut bar = String::with_capacity(WORKING_BAR);
+    for i in 0..WORKING_BAR {
+        bar.push(if i < filled { '\u{2501}' } else { '\u{2500}' });
+    }
+    Span::styled(bar, Style::default().fg(theme.addr))
 }
 
 /// A byte count for a column, or a dash when analysis could not establish one. An empty
@@ -1640,5 +1915,253 @@ mod image_preview {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod working_bar_tests {
+    use super::{WORKING_BAR, heading, working_bar};
+    use crate::theme::Theme;
+
+    fn text(spans: &[ratatui::text::Span<'static>]) -> String {
+        spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn bar(done: usize, total: Option<usize>) -> String {
+        working_bar(done, total, &Theme::dark()).content.to_string()
+    }
+
+    /// A real fraction of the run, from the count the decompiler itself reported.
+    #[test]
+    fn the_bar_fills_in_proportion_to_what_is_done() {
+        assert_eq!(bar(0, Some(100)).matches('\u{2501}').count(), 0);
+        assert_eq!(
+            bar(50, Some(100)).matches('\u{2501}').count(),
+            WORKING_BAR / 2
+        );
+        assert_eq!(bar(100, Some(100)).matches('\u{2501}').count(), WORKING_BAR);
+        assert_eq!(
+            bar(140, Some(100)).matches('\u{2501}').count(),
+            WORKING_BAR,
+            "a run that overshoots its own count still stops at full"
+        );
+        // Before the run has said how many there are, an empty bar rather than a guess.
+        assert_eq!(bar(7, None).matches('\u{2501}').count(), 0);
+        assert_eq!(bar(7, Some(0)).matches('\u{2501}').count(), 0);
+        for (d, t) in [(0, Some(9)), (3, None), (9, Some(9))] {
+            assert_eq!(bar(d, t).chars().count(), WORKING_BAR, "{d}/{t:?}");
+        }
+    }
+
+    /// While a run is going the heading carries the bar at the far right of the pane, and
+    /// nothing else changes about it.
+    #[test]
+    fn a_running_heading_ends_with_the_bar_at_the_right_edge() {
+        let theme = Theme::dark();
+        let idle = text(&heading("main", "ida", 48, None, &theme));
+        assert_eq!(
+            idle, "  main · ida",
+            "nothing extra when nothing is running"
+        );
+
+        let busy = text(&heading("main", "ida", 48, Some((25, Some(100))), &theme));
+        assert_eq!(busy.chars().count(), 48, "fills the pane exactly: {busy:?}");
+        assert!(busy.starts_with("  main · ida"), "{busy:?}");
+        assert_eq!(
+            busy.chars().skip(48 - WORKING_BAR).collect::<String>(),
+            bar(25, Some(100)),
+            "the bar is the last thing on the line"
+        );
+    }
+
+    /// A long name gives way to the bar rather than pushing it off the pane.
+    #[test]
+    fn a_long_name_is_truncated_so_the_bar_still_fits() {
+        let theme = Theme::dark();
+        let long = "a_very_long_function_name_that_will_not_fit_in_the_pane";
+        let busy = text(&heading(long, "ida", 40, Some((1, Some(4))), &theme));
+        assert_eq!(busy.chars().count(), 40, "{busy:?}");
+        assert!(busy.ends_with(&bar(1, Some(4))), "{busy:?}");
+        assert!(busy.contains('\u{2026}'), "says it was cut: {busy:?}");
+    }
+}
+
+/// The long lists build only the rows on screen. These are the properties that has to keep.
+#[cfg(test)]
+mod windowed_lists {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{Panel, PanelView, Tab};
+    use crate::theme::Theme;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const ROWS: u16 = 12;
+
+    fn open(fixture: &str) -> Option<redbg_engine::Document> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(fixture);
+        if !path.exists() {
+            return None;
+        }
+        redbg_engine::isolate_for_tests();
+        redbg_engine::Document::open_ephemeral(path, &redbg_engine::LoadOptions::default()).ok()
+    }
+
+    fn draw(panel: &mut Panel, doc: &redbg_engine::Document) -> String {
+        let theme = Theme::dark();
+        let decomp = redbg_engine::Decompilations::default();
+        let mut term = Terminal::new(TestBackend::new(80, ROWS)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            panel.render(
+                f,
+                area,
+                doc,
+                doc.start_address().unwrap_or(redbg_model::Va::ZERO),
+                &PanelView {
+                    theme: &theme,
+                    marquee: 0,
+                    focused: true,
+                    filter_editing: false,
+                    xref_focus: None,
+                    decomp: &decomp,
+                },
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The selection has to be on screen wherever it is in the list — which is the whole
+    /// job of the window, and the thing a naive `take(height)` gets wrong.
+    #[test]
+    fn the_selected_row_is_visible_wherever_it_is_in_the_list() {
+        let Some(doc) = open("macho-x86_64") else {
+            return;
+        };
+        let last = doc.strings().len().saturating_sub(1);
+        if last == 0 {
+            return;
+        }
+        for at in [0, 1, last / 2, last] {
+            let mut panel = Panel::new();
+            panel.show(Tab::Strings);
+            panel.set_selected(at);
+            let screen = draw(&mut panel, &doc);
+            let want = doc
+                .strings()
+                .records()
+                .get(at)
+                .map(|r| format!("{:x}", r.va.raw()))
+                .unwrap();
+            assert!(
+                screen.contains(&want),
+                "string {at} of {last} at {want} is not on screen:\n{screen}"
+            );
+            assert_eq!(
+                panel.selected_address(&doc, redbg_model::Va::ZERO),
+                doc.strings().records().get(at).map(|r| r.va),
+            );
+        }
+    }
+
+    /// Windowing must not change what the list says — only how much of it is built.
+    #[test]
+    fn a_window_says_what_the_whole_list_would_have_said() {
+        let Some(doc) = open("macho-x86_64") else {
+            return;
+        };
+        for tab in [Tab::Strings, Tab::Functions] {
+            let mut panel = Panel::new();
+            panel.show(tab);
+            let screen = draw(&mut panel, &doc);
+            let flex = tab.flex_width(panel.width);
+            // Row zero is at the top when the selection is, so the screen reads as the
+            // first rows of the list, in order.
+            for i in 0..3usize {
+                let Some(row) = Panel::list_row(tab, &doc, &Theme::dark(), flex, i) else {
+                    continue;
+                };
+                let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(
+                    screen.contains(text.trim_end()),
+                    "row {i} of {tab:?} reads differently windowed:\n{text:?}\n{screen}"
+                );
+            }
+        }
+    }
+
+    /// The narrowed list is cached; it has to be the same list a fresh narrowing gives.
+    #[test]
+    fn a_filter_keeps_exactly_the_rows_that_match() {
+        let Some(doc) = open("macho-x86_64") else {
+            return;
+        };
+        let mut panel = Panel::new();
+        panel.show(Tab::Strings);
+        panel.set_filter("e");
+        draw(&mut panel, &doc);
+
+        let flex = Tab::Strings.flex_width(panel.width);
+        let query = redbg_engine::Query::parse("e").unwrap();
+        let mut buf = String::new();
+        let want: Vec<usize> = (0..doc.strings().len())
+            .filter(|i| {
+                Panel::list_key(Tab::Strings, &doc, flex, *i, &mut buf);
+                query.matches(&buf)
+            })
+            .collect();
+        assert_eq!(panel.count(&doc, redbg_model::Va::ZERO), want.len());
+        assert_eq!(
+            panel.selected_address(&doc, redbg_model::Va::ZERO),
+            want.first()
+                .and_then(|i| doc.strings().records().get(*i))
+                .map(|r| r.va),
+            "the first match is what the selection lands on"
+        );
+
+        // Drawing again must reuse the narrowing without changing it.
+        draw(&mut panel, &doc);
+        assert_eq!(panel.count(&doc, redbg_model::Va::ZERO), want.len());
+    }
+
+    /// The cache is keyed on what it was built from, so a rename has to invalidate it.
+    #[test]
+    fn a_rename_renarrows_the_list_it_belongs_to() {
+        let Some(mut doc) = open("macho-x86_64") else {
+            return;
+        };
+        let Some(target) = doc.functions().first().map(|f| f.va) else {
+            return;
+        };
+        let mut panel = Panel::new();
+        panel.show(Tab::Functions);
+        panel.set_filter("zzmarkerzz");
+        draw(&mut panel, &doc);
+        assert_eq!(
+            panel.count(&doc, redbg_model::Va::ZERO),
+            0,
+            "nothing is called that yet"
+        );
+
+        doc.rename(target, "zzmarkerzz");
+        draw(&mut panel, &doc);
+        assert_eq!(
+            panel.count(&doc, redbg_model::Va::ZERO),
+            1,
+            "a rename has to reach a list that is already narrowed"
+        );
+        assert_eq!(
+            panel.selected_address(&doc, redbg_model::Va::ZERO),
+            Some(target)
+        );
     }
 }

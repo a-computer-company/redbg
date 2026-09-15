@@ -804,9 +804,9 @@ The stated goal is "beautiful and easy to understand". Concretely:
     accented. The tool never lies about how confident it is.
 11. **No emoji in chrome**, no animated spinners that redraw at 60 fps, no ASCII art banners.
     Restraint reads as quality in a terminal.
-12. **Copy is easy.** `y` yanks the current address/line/selection to the system clipboard
-    (`arboard`), and mouse capture is toggleable (`F12`) because capture breaks native
-    terminal text selection — document the shift-drag bypass too.
+12. **Copy is easy.** `y` yanks the current address/line/selection to the system clipboard,
+    and the terminal keeps its own click-and-drag text selection, which redbg never takes
+    away.
 
 ### 9.2 Layout
 
@@ -844,8 +844,8 @@ the instruction**, dim enough to read as marginalia rather than as content.
   in redbg depends on (scroll, jump, xref-follow and the line-delta index are all expressed
   in lines). `"wrap"` is available for people who want IDA's continuation lines and accept
   that cost.
-- **Not selectable, ever.** The cursor never enters the column, a mouse click on it selects
-  the instruction row instead, and `y` yanks the disassembly without the bytes. It is
+- **Not selectable, ever.** The cursor never enters the column, and `y` yanks the
+  disassembly without the bytes. It is
   reference material you glance at, not something you navigate through. A separate command
   yanks the bytes when those are what you actually want.
 - `ui.bytes.show = false` removes it entirely; `Space` toggles it at runtime, and
@@ -1122,7 +1122,6 @@ the source of truth.
 | `]` / `[` | `panel.next` / `panel.prev` | Cycle side tabs |
 | `z` | `pane.zen` | Maximise/restore focused pane |
 | `Ctrl-←/→` | `pane.resize` | Adjust split ratio |
-| `F12` | `mouse.toggle` | Toggle mouse capture (restores native text selection) |
 | `Ctrl-L` | `view.redraw` | Force redraw |
 | `q` | `app.quit` | Quit (flushes project state) |
 | `Esc` | `nav.back` | Back / cancel — never quits |
@@ -1175,9 +1174,9 @@ the source of truth.
 | `L` (Pseudocode) | Toggle the LLM readability layer (Phase 7) |
 | `d` (Bookmarks) | Delete bookmark |
 
-Mouse: click to focus a pane, click a tab header to select it, click a row to select, wheel to
-scroll, double-click a reference to follow it, drag the split to resize. Mouse is a
-convenience layer over the same commands — it never reaches a capability the keyboard cannot.
+Input is keyboard-only. redbg never captures the mouse, so the terminal keeps its own
+click-and-drag text selection — the only way to copy an address off the screen, and worth
+more than any pointer gesture a keymap already covers.
 
 ---
 
@@ -1314,8 +1313,8 @@ item.
 - [ ] Navigation history stack (back/forward, capped, deduped).
 
 **1.4 TUI (`redbg-tui`)**
-- [ ] `ratatui` + `crossterm`: alternate screen, raw mode, bracketed paste, mouse capture,
-      restored correctly on quit, panic, `SIGINT`, `SIGTERM`, and `SIGWINCH` resize.
+- [ ] `ratatui` + `crossterm`: alternate screen, raw mode, bracketed paste, restored
+      correctly on quit, panic, `SIGINT`, `SIGTERM`, and `SIGWINCH` resize.
 - [ ] Event loop: `poll(16ms)` + `needs_redraw` dirty flag; idle CPU ≈ 0%. Verify with
       `top` — an idle TUI burning a core is the classic ratatui mistake.
 - [ ] Header, listing pane, status line per §9.2 (side panel comes in Phase 2).
@@ -1449,13 +1448,8 @@ After this phase the tool is genuinely useful for triage.
       `n`/`N` cycle; matches highlighted in the listing and the hex view.
 - [ ] Meet the §9.6 search budgets and record them.
 
-**2.4 Mouse**
-- [ ] Click to focus a pane; click a tab header; click a row to select; wheel scroll (with
-      correct backward-scroll behaviour, which is where the §9.4 algorithm pays off);
-      double-click a reference to follow; drag the split to resize; `F12` toggles capture.
-
 **Exit criteria:** open a 100 MB binary, first strings appear <100 ms, full scan <2 s while the
-UI stays at 60 fps; every panel navigable by keyboard alone and by mouse alone; warm reopen
+UI stays at 60 fps; every panel navigable by keyboard alone; warm reopen
 <150 ms; bookmarks survive `SIGKILL`.
 
 ---
@@ -1667,7 +1661,7 @@ UPX-packed fixture is correctly flagged with evidence.
 
 **→ End of Stage 1 (v0.1).** Tag `v0.1.0`. Write release notes. Everything the user asked for
 in the first pass is now delivered: load, instructions, strings, bytes, pseudocode, functions,
-bookmarks, keyboard and mouse navigation, CLI parity, carving/entropy/unpacking. No debugger.
+bookmarks, keyboard navigation, CLI parity, carving/entropy/unpacking. No debugger.
 
 ---
 
@@ -1897,7 +1891,6 @@ following as requirements, tested where testable:
 | Feature creep before the core is solid | Nothing is finished well | Phase gates; no work from Phase N+1 before Phase N's boxes are ticked |
 | External tool version drift (Ghidra 11 vs 12) | Stale or wrong cached output | Tool version in every cache key; `xtask doctor`; ADR when behaviour differs |
 | Terminal left corrupted by a panic | Users lose their shell, and their goodwill | Panic hook restoring the terminal, tested (Phase 0) |
-| Mouse capture breaks copy/paste | Constant low-grade annoyance | `F12` toggle, documented shift-drag bypass, `y` yank command |
 | Hostile input panics or OOMs the tool | A crash on the sample you most needed to analyse | Law 7, the hostile fixtures from Phase 0, and allocation caps derived from real file size rather than header fields |
 | Cache corruption loses user bookmarks | Unforgivable | Law 8: user data in separate files, atomic writes, never auto-deleted |
 | `redbg` name collides with another tool | Install friction | Decide the published binary name in Phase 8 before any release |

@@ -20,10 +20,17 @@ use std::time::Instant;
 pub enum DecompState {
     /// Nothing asked for yet.
     Idle,
-    /// Running, with how long it has been going.
+    /// Running, with how long it has been going and how many functions have arrived.
+    ///
+    /// The count matters: a run reports as it goes, so "still working" and "nothing to show
+    /// yet" are different states and the pane should not conflate them.
     Running {
         provider: &'static str,
         seconds: u64,
+        done: usize,
+        /// How many functions the run will attempt, once it has said so. `None` for the
+        /// first seconds, while the tool is still analysing and has not counted them.
+        total: Option<usize>,
     },
     /// Finished; results are in the cache.
     Ready {
@@ -37,11 +44,54 @@ pub enum DecompState {
     },
 }
 
+/// What a poll of the running job found.
+///
+/// Three states rather than a bool because a streaming run has two different kinds of news:
+/// functions arrived and the screen should show them, or the run ended and the results are
+/// final. Only the second is worth writing to the session cache — doing that on every batch
+/// would rewrite the whole cache dozens of times per run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Polled {
+    /// Nothing new since last time.
+    Nothing,
+    /// Functions arrived; the run is still going.
+    More,
+    /// The run ended, for better or worse.
+    Ended,
+}
+
+impl Polled {
+    /// Whether the screen needs redrawing.
+    #[must_use]
+    pub const fn changed(self) -> bool {
+        !matches!(self, Self::Nothing)
+    }
+
+    /// Whether the results are final, and so worth caching.
+    #[must_use]
+    pub const fn ended(self) -> bool {
+        matches!(self, Self::Ended)
+    }
+}
+
+/// What a running job reports back, function by function.
+enum Progress {
+    /// How many functions the run will attempt.
+    Total(usize),
+    /// One function, ready to read.
+    One(Box<redbg_extern::Decompilation>),
+    /// The run ended. `Err` is a failure; `Ok` means everything was delivered.
+    Ended(Result<()>),
+}
+
 /// A decompilation running in the background.
 pub struct DecompJob {
     provider: &'static str,
     started: Instant,
-    rx: Receiver<Result<Decompiled>>,
+    rx: Receiver<Progress>,
+    /// Functions delivered so far, and how many there will be once the run has said.
+    done: usize,
+    total: Option<usize>,
 }
 
 impl std::fmt::Debug for DecompJob {
@@ -129,11 +179,15 @@ impl Decompilations {
     /// Refusing to start a second run matters: two Ghidra instances on one binary would
     /// fight over the same project directory, and the user pressing the key twice should
     /// not be punished for it.
+    /// `first` is what to decompile before anything else — the function on screen, then the
+    /// entry point. Everything is still decompiled; this only decides the order, which is
+    /// what decides how long the reader waits for the one function they are looking at.
     pub fn start(
         &mut self,
         binary: PathBuf,
         work_dir: PathBuf,
         provider: Box<dyn Decompiler + Send>,
+        first: Vec<u64>,
     ) {
         if self.job.is_some() {
             return;
@@ -150,50 +204,91 @@ impl Decompilations {
 
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let result = provider.decompile_all(&binary, &work_dir);
-            // A send failure means the UI has gone away, which is not an error here.
-            let _ = tx.send(result);
+            let plan = redbg_extern::Plan { first: &first };
+            let sender = tx.clone();
+            let result = provider.decompile_streaming(&binary, &work_dir, &plan, &mut |made| {
+                // A send failure means the UI has gone away; the run may as well finish,
+                // and there is nothing useful to do about it here.
+                let _ = sender.send(match made {
+                    redbg_extern::Produced::Total(n) => Progress::Total(n),
+                    redbg_extern::Produced::Function(one) => Progress::One(one),
+                });
+            });
+            let _ = tx.send(Progress::Ended(result));
         });
         self.job = Some(DecompJob {
             provider: id,
             started: Instant::now(),
             rx,
+            done: 0,
+            total: None,
         });
     }
 
     /// Collect a finished run. Called from the event loop; never blocks.
     ///
     /// Returns true when something changed and the screen needs redrawing.
-    pub fn poll(&mut self) -> bool {
-        let Some(job) = &self.job else { return false };
-        match job.rx.try_recv() {
-            Ok(Ok(results)) => {
-                let provider = job.provider;
-                self.results = results;
-                self.state = DecompStateStore::Ready { provider };
-                self.job = None;
-                true
-            }
-            Ok(Err(e)) => {
-                self.state = DecompStateStore::Failed {
-                    provider: job.provider,
-                    message: e.message().to_string(),
-                    hint: e.hint().map(ToString::to_string),
-                };
-                self.job = None;
-                true
-            }
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => {
-                // The worker died without sending, which should not happen; say so rather
-                // than leaving the pane spinning forever.
-                self.state = DecompStateStore::Failed {
-                    provider: job.provider,
-                    message: "the decompiler worker stopped unexpectedly".into(),
-                    hint: None,
-                };
-                self.job = None;
-                true
+    /// Collect whatever the running job has produced. Called from the event loop; never
+    /// blocks.
+    ///
+    /// Drains rather than taking one: a decompiler mid-run delivers faster than the screen
+    /// redraws, and leaving the rest queued would show the results arriving one frame at a
+    /// time long after they were ready.
+    ///
+    /// Says whether anything arrived, and whether the run is over.
+    pub fn poll(&mut self) -> Polled {
+        let Some(job) = &mut self.job else {
+            return Polled::Nothing;
+        };
+        let mut changed = false;
+        loop {
+            match job.rx.try_recv() {
+                Ok(Progress::Total(n)) => {
+                    job.total = Some(n);
+                    changed = true;
+                }
+                Ok(Progress::One(one)) => {
+                    job.done += 1;
+                    self.results.insert(one.va, *one);
+                    changed = true;
+                }
+                Ok(Progress::Ended(Ok(()))) => {
+                    self.state = DecompStateStore::Ready {
+                        provider: job.provider,
+                    };
+                    self.job = None;
+                    return Polled::Ended;
+                }
+                Ok(Progress::Ended(Err(e))) => {
+                    // Whatever arrived before the failure is kept: a run that died partway
+                    // has still decompiled the functions it reported, and throwing them
+                    // away would be a second failure on top of the first.
+                    self.state = DecompStateStore::Failed {
+                        provider: job.provider,
+                        message: e.message().to_string(),
+                        hint: e.hint().map(ToString::to_string),
+                    };
+                    self.job = None;
+                    return Polled::Ended;
+                }
+                Err(TryRecvError::Empty) => {
+                    return if changed {
+                        Polled::More
+                    } else {
+                        Polled::Nothing
+                    };
+                }
+                Err(TryRecvError::Disconnected) => {
+                    // The worker died without saying so, which should not happen; say it
+                    // rather than leaving the pane spinning forever.
+                    self.state = DecompStateStore::Failed {
+                        provider: job.provider,
+                        message: "the decompiler worker stopped unexpectedly".into(),
+                        hint: None,
+                    };
+                    self.job = None;
+                    return Polled::Ended;
+                }
             }
         }
     }
@@ -203,6 +298,8 @@ impl Decompilations {
             return DecompState::Running {
                 provider: job.provider,
                 seconds: job.started.elapsed().as_secs(),
+                done: job.done,
+                total: job.total,
             };
         }
         match &self.state {
@@ -498,7 +595,10 @@ mod tests {
         assert_eq!(d.state(), DecompState::Idle);
         assert!(!d.is_running());
         assert!(d.is_empty());
-        assert!(!d.poll(), "polling with no job must not report a change");
+        assert!(
+            !d.poll().changed(),
+            "polling with no job must not report a change"
+        );
     }
 
     #[test]
@@ -511,11 +611,13 @@ mod tests {
             fn unavailable(&self) -> Option<String> {
                 Some("not installed".into())
             }
-            fn decompile_all(
+            fn decompile_streaming(
                 &self,
                 _: &std::path::Path,
                 _: &std::path::Path,
-            ) -> Result<Decompiled> {
+                _: &redbg_extern::Plan<'_>,
+                _: &mut dyn FnMut(redbg_extern::Produced),
+            ) -> Result<()> {
                 unreachable!("must not run when unavailable")
             }
         }
@@ -524,6 +626,7 @@ mod tests {
             PathBuf::from("/bin/ls"),
             PathBuf::from("/tmp"),
             Box::new(Missing),
+            Vec::new(),
         );
         assert!(!d.is_running());
         match d.state() {
@@ -542,13 +645,15 @@ mod tests {
             fn unavailable(&self) -> Option<String> {
                 None
             }
-            fn decompile_all(
+            fn decompile_streaming(
                 &self,
                 _: &std::path::Path,
                 _: &std::path::Path,
-            ) -> Result<Decompiled> {
+                _: &redbg_extern::Plan<'_>,
+                _: &mut dyn FnMut(redbg_extern::Produced),
+            ) -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                Ok(Decompiled::new())
+                Ok(())
             }
         }
         let mut d = Decompilations::default();
@@ -556,6 +661,7 @@ mod tests {
             PathBuf::from("/bin/ls"),
             PathBuf::from("/tmp"),
             Box::new(Slow),
+            Vec::new(),
         );
         assert!(d.is_running());
         // A second request while one is in flight is ignored, not queued: two Ghidra
@@ -564,8 +670,85 @@ mod tests {
             PathBuf::from("/bin/ls"),
             PathBuf::from("/tmp"),
             Box::new(Slow),
+            Vec::new(),
         );
         assert!(d.is_running());
+    }
+
+    /// The point of the whole arrangement: a function is readable as soon as the decompiler
+    /// has finished it, rather than when it has finished the binary.
+    #[test]
+    fn functions_are_readable_before_the_run_ends() {
+        struct Trickle;
+        impl Decompiler for Trickle {
+            fn id(&self) -> &'static str {
+                "trickle"
+            }
+            fn unavailable(&self) -> Option<String> {
+                None
+            }
+            fn decompile_streaming(
+                &self,
+                _: &std::path::Path,
+                _: &std::path::Path,
+                plan: &redbg_extern::Plan<'_>,
+                out: &mut dyn FnMut(redbg_extern::Produced),
+            ) -> Result<()> {
+                out(redbg_extern::Produced::Total(plan.first.len()));
+                // What the plan asked for first, exactly as a provider would honour it.
+                for va in plan.first {
+                    out(redbg_extern::Produced::Function(Box::new(
+                        redbg_extern::Decompilation {
+                            va: *va,
+                            size: 4,
+                            name: format!("fn_{va:x}"),
+                            code: "void wanted(void) {}".into(),
+                            lines: Vec::new(),
+                        },
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                Ok(())
+            }
+        }
+        let mut d = Decompilations::default();
+        d.start(
+            PathBuf::from("/bin/ls"),
+            PathBuf::from("/tmp"),
+            Box::new(Trickle),
+            vec![0x1000],
+        );
+
+        // The prioritised function arrives while the run is still going.
+        let mut saw = None;
+        for _ in 0..100 {
+            if d.poll().changed() {
+                saw = d.covering(0x1000).map(|r| r.name.clone());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(saw.as_deref(), Some("fn_1000"), "not delivered mid-run");
+        assert!(d.is_running(), "and the run is still going");
+        match d.state() {
+            DecompState::Running { done, total, .. } => {
+                assert_eq!(done, 1);
+                assert_eq!(total, Some(1), "the run says how many it will do");
+            }
+            other => unreachable!("expected a running state, got {other:?}"),
+        }
+
+        // And the end is reported once, as the end.
+        let mut ended = false;
+        for _ in 0..200 {
+            if d.poll().ended() {
+                ended = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ended, "the run never reported finishing");
+        assert!(!d.is_running());
     }
 
     #[test]

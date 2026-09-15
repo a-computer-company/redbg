@@ -19,6 +19,9 @@ pub enum Action {
     Open,
     OpenRecent(usize),
     Carve,
+    /// Throw away everything derived from the binary and analyse it again, keeping the
+    /// user's own marks.
+    Reanalyze,
     SaveSession,
     Close,
     Settings,
@@ -140,19 +143,6 @@ impl MenuBar {
         action
     }
 
-    /// Menu titles are clickable: returns the menu a column falls in.
-    pub fn menu_at_column(column: u16) -> Option<usize> {
-        let mut x = 1u16;
-        for (i, title) in MENUS.iter().enumerate() {
-            let width = u16::try_from(title.len() + 2).unwrap_or(0);
-            if column >= x && column < x + width {
-                return Some(i);
-            }
-            x += width;
-        }
-        None
-    }
-
     pub fn open_menu(&mut self, index: usize) {
         self.open = (index < MENUS.len()).then_some(index);
         self.selected = 0;
@@ -172,6 +162,7 @@ impl MenuBar {
                         Item::plain(format!("  {path}"), "", Action::OpenRecent(i))
                     }));
                 }
+                items.push(Item::plain("Re-analyze", "", Action::Reanalyze));
                 items.push(Item::plain("Save session", "Ctrl-S", Action::SaveSession));
                 items.push(Item::plain("Close", "Ctrl-W", Action::Close));
                 items.push(Item::plain("Settings…", "F12", Action::Settings));
@@ -326,20 +317,6 @@ mod tests {
         show_comments: true,
         show_panel: true,
     };
-
-    #[test]
-    fn menu_columns_map_to_titles() {
-        // " File  View  Settings  Help "
-        assert_eq!(MenuBar::menu_at_column(1), Some(0));
-        assert_eq!(MenuBar::menu_at_column(5), Some(0));
-        assert_eq!(MenuBar::menu_at_column(7), Some(1));
-        assert_eq!(
-            MenuBar::menu_at_column(0),
-            None,
-            "the leading pad belongs to nothing"
-        );
-        assert_eq!(MenuBar::menu_at_column(200), None);
-    }
 
     #[test]
     fn selection_is_clamped_to_the_menu() {

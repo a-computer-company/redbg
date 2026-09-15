@@ -17,7 +17,7 @@ pub mod workspace;
 
 pub use carvejob::{CarveState, Carving};
 pub use decomp::{
-    DECOMPILERS, DecompState, Decompilations, DecompilerStatus, decompiler_survey,
+    DECOMPILERS, DecompState, Decompilations, DecompilerStatus, Polled, decompiler_survey,
     provider_by_name, provider_for, resolve_decompiler, rewrite_names,
 };
 pub use diff::{BinaryFingerprint, DiffReport, diff, fingerprint};

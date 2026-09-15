@@ -40,7 +40,7 @@ const FORMAT_VERSION: u32 = 2;
 
 /// What analysis produces. Bump when sweep, descent, xrefs or string scanning change what
 /// they find, so snapshots written by the old code are ignored rather than believed.
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
 
 const FILE_NAME: &str = "analysis.bin";
 

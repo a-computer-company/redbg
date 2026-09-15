@@ -16,8 +16,8 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+use redbg_engine::Monitor;
 use redbg_engine::{LoadOptions, Workspace};
-use redbg_engine::{Monitor, Tier, TierState};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -62,6 +62,34 @@ pub fn open(
         opened
     });
     opened.map_err(anyhow::Error::from)
+}
+
+/// Re-open the document in `index` from its file, showing progress while it analyses.
+///
+/// The same inversion as [`open`] and for the same reason: the document owns a decoder that
+/// cannot cross threads, so the screen moves instead of the work.
+pub fn reload(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    workspace: &mut Workspace,
+    index: usize,
+    options: &LoadOptions,
+    theme: &Theme,
+) -> Result<()> {
+    let monitor = Monitor::new();
+    let finished = AtomicBool::new(false);
+    let name = workspace
+        .path_of(index)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "binary".to_string());
+
+    let done = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| watch(terminal, &monitor, &finished, &name, theme));
+        let done = workspace.reload_watched(index, options, &monitor);
+        finished.store(true, Ordering::Relaxed);
+        let _ = watcher.join();
+        done
+    });
+    done.map_err(anyhow::Error::from)
 }
 
 /// Run `work` on this thread while another watches for `Esc`.
@@ -145,23 +173,47 @@ fn draw(
 ) {
     use ratatui::widgets::Widget;
 
-    let mut lines = vec![
+    let percent = monitor.overall_percent();
+    let filled = (percent as usize * BAR).div_ceil(100).min(BAR);
+    let stage = monitor
+        .current()
+        .map_or_else(|| "finishing".to_string(), |t| t.label().to_string());
+
+    let lines = vec![
         Line::from(Span::styled(
-            name.to_string(),
+            "Loading\u{2026}",
             Style::default()
                 .fg(theme.symbol)
                 .add_modifier(Modifier::BOLD),
         )),
+        Line::from(Span::styled(
+            name.to_string(),
+            Style::default().fg(theme.comment_auto),
+        )),
         Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                format!(
+                    "{}{}",
+                    "\u{2593}".repeat(filled),
+                    "\u{2591}".repeat(BAR - filled)
+                ),
+                Style::default().fg(theme.addr),
+            ),
+            Span::styled(
+                format!(" {percent:>3}%"),
+                Style::default().fg(theme.comment_auto),
+            ),
+        ]),
+        // What it is doing, in words. The bar says how far; this says what for, which is
+        // the difference between a wait you can judge and one you can only endure.
+        Line::from(Span::styled(stage, Style::default().fg(theme.comment_auto))),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "Esc  cancel",
+            Style::default().fg(theme.bytes),
+        )),
     ];
-    for tier in Tier::ALL {
-        lines.push(tier_line(tier, monitor.state(tier), theme));
-    }
-    lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "Esc  cancel",
-        Style::default().fg(theme.bytes),
-    )));
 
     // Vertically centred, because a block of text pinned to the top of an empty screen looks
     // like a crash report rather than a status.
@@ -183,102 +235,82 @@ fn draw(
 /// How wide the bar is, in cells.
 const BAR: usize = 24;
 
-fn tier_line(tier: Tier, state: TierState, theme: &Theme) -> Line<'static> {
-    let (bar, tail, style) = match state {
-        TierState::Waiting => (
-            "░".repeat(BAR),
-            "  waiting".to_string(),
-            Style::default().fg(theme.bytes),
-        ),
-        TierState::Done => (
-            "▓".repeat(BAR),
-            "  done".to_string(),
-            Style::default().fg(theme.string_text),
-        ),
-        TierState::Running { .. } => {
-            let percent = state.percent();
-            let filled = percent.map_or(0, |p| (p as usize * BAR).div_ceil(100).min(BAR));
-            (
-                format!("{}{}", "▓".repeat(filled), "░".repeat(BAR - filled)),
-                percent.map_or_else(|| "  …".to_string(), |p| format!("{p:>4}%")),
-                Style::default().fg(theme.addr),
-            )
-        }
-    };
-    Line::from(vec![
-        Span::styled(
-            format!("{:<14}", tier.label()),
-            Style::default().fg(theme.bytes),
-        ),
-        Span::styled(bar, style),
-        Span::styled(tail, Style::default().fg(theme.bytes)),
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use ratatui::backend::TestBackend;
+    use redbg_engine::Tier;
 
-    fn text(state: TierState) -> String {
-        tier_line(Tier::Sweep, state, &Theme::dark())
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect()
-    }
-
-    /// A tier that has not begun must not look like one that is stuck at zero.
-    #[test]
-    fn a_waiting_tier_says_so_rather_than_showing_an_empty_bar_at_zero_percent() {
-        assert!(text(TierState::Waiting).contains("waiting"));
-        assert!(!text(TierState::Waiting).contains('%'));
-    }
-
-    #[test]
-    fn a_running_tier_fills_its_bar_in_proportion() {
-        let half = text(TierState::Running {
-            done: 50,
-            total: 100,
-        });
-        assert!(half.contains("50%"), "{half}");
-        assert_eq!(half.matches('▓').count(), BAR / 2);
-        assert_eq!(half.matches('░').count(), BAR / 2);
-    }
-
-    #[test]
-    fn a_finished_tier_is_full_and_says_done() {
-        let done = text(TierState::Done);
-        assert_eq!(done.matches('▓').count(), BAR);
-        assert!(done.contains("done"));
-    }
-
-    /// The whole screen, rendered. A progress display that compiles but paints nothing is
-    /// the failure this catches.
-    #[test]
-    fn the_screen_names_the_binary_and_every_tier() {
+    fn screen(monitor: &Monitor) -> String {
         let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
-        let monitor = Monitor::new();
-        monitor.begin(Tier::Sweep, 100);
-        monitor.advance(Tier::Sweep, 25);
         let theme = Theme::dark();
         terminal
-            .draw(|f| draw(f.area(), f.buffer_mut(), "target.bin", &monitor, &theme))
+            .draw(|f| draw(f.area(), f.buffer_mut(), "target.bin", monitor, &theme))
             .unwrap();
-
-        let screen: String = terminal
+        terminal
             .backend()
             .buffer()
             .content()
             .iter()
             .map(ratatui::buffer::Cell::symbol)
-            .collect();
+            .collect()
+    }
+
+    /// One bar, in words a person can act on. The tier numbers this replaced — `T1`, `T2`,
+    /// `T3` — are how PLAN.md numbers the pipeline, and meant nothing to anyone waiting.
+    #[test]
+    fn the_screen_says_what_it_is_loading_and_how_far_along_it_is() {
+        let monitor = Monitor::new();
+        monitor.begin(Tier::Sweep, 100);
+        monitor.advance(Tier::Sweep, 50);
+        let screen = screen(&monitor);
+
+        assert!(screen.contains("Loading"), "{screen}");
         assert!(screen.contains("target.bin"), "{screen}");
-        assert!(screen.contains("25%"), "{screen}");
-        for tier in Tier::ALL {
-            assert!(screen.contains(tier.label()), "missing {}", tier.label());
-        }
+        assert!(screen.contains("16%"), "half of the first of three tiers");
+        assert!(screen.contains(Tier::Sweep.label()), "names the stage");
         assert!(screen.contains("Esc"), "no way to cancel is offered");
+        for n in ["T1", "T2", "T3"] {
+            assert!(!screen.contains(n), "{n} is jargon, not a status");
+        }
+    }
+
+    #[test]
+    #[ignore = "prints the loading screen: cargo test -p redbg-tui loading_preview -- --ignored --nocapture"]
+    fn loading_preview() {
+        let monitor = Monitor::new();
+        monitor.begin(Tier::Sweep, 100);
+        monitor.advance(Tier::Sweep, 40);
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let theme = Theme::dark();
+        terminal
+            .draw(|f| draw(f.area(), f.buffer_mut(), "target.bin", &monitor, &theme))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            let row: String = (0..buf.area.width)
+                .map(|x| buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol))
+                .collect();
+            println!("|{}|", row.trim_end());
+        }
+    }
+
+    #[test]
+    fn the_bar_fills_in_proportion_and_is_full_at_the_end() {
+        let monitor = Monitor::new();
+        assert_eq!(screen(&monitor).matches('\u{2593}').count(), 0);
+
+        monitor.finish(Tier::Sweep);
+        monitor.finish(Tier::Descent);
+        let two_thirds = screen(&monitor);
+        assert!(two_thirds.contains("66%"), "{two_thirds}");
+        assert_eq!(two_thirds.matches('\u{2593}').count(), BAR * 2 / 3);
+
+        monitor.finish_all();
+        let done = screen(&monitor);
+        assert!(done.contains("100%"), "{done}");
+        assert_eq!(done.matches('\u{2593}').count(), BAR);
+        assert_eq!(done.matches('\u{2591}').count(), 0);
     }
 }

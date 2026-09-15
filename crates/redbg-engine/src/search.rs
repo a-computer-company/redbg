@@ -79,7 +79,7 @@ impl Matcher {
     #[must_use]
     pub fn matches(&self, text: &str) -> bool {
         match self {
-            Self::Substring(needle) => text.to_lowercase().contains(needle),
+            Self::Substring(needle) => contains_folded(text, needle),
             Self::Regex(re) => re.is_match(text),
             Self::Fuzzy(needle) => fuzzy_score(needle, text).is_some(),
             Self::Number(want) => numbers_in(text).contains(want),
@@ -98,6 +98,28 @@ impl Matcher {
             other => other.matches(text).then_some(0),
         }
     }
+}
+
+/// Case-insensitive `contains`, without folding the haystack into a new string to do it.
+///
+/// The needle arrives already folded. Where both sides are ASCII — which is nearly every
+/// row, symbol and string a query is ever tested against — the comparison folds a byte at a
+/// time and allocates nothing, which is what lets a filter run over a Go binary's whole
+/// string table per keystroke. Anything else falls back to the Unicode fold, where a
+/// character's lower case can be more than one character and a byte-wise walk would be
+/// wrong.
+fn contains_folded(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if !text.is_ascii() || !needle.is_ascii() {
+        return text.to_lowercase().contains(needle);
+    }
+    let (text, needle) = (text.as_bytes(), needle.as_bytes());
+    text.len() >= needle.len()
+        && text
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Score `text` against a fuzzy `needle`, or `None` if the characters are not all there in

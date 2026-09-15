@@ -89,9 +89,7 @@ impl Listing {
 
     /// Does this address carry a header line?
     fn has_header(va: Va, doc: &Document) -> bool {
-        doc.marks().name(va).is_some()
-            || doc.functions().iter().any(|f| f.va == va)
-            || doc.is_label(va)
+        doc.marks().name(va).is_some() || doc.function_starting_at(va).is_some() || doc.is_label(va)
     }
 
     fn xref_count(va: Va, doc: &Document) -> (usize, usize) {
@@ -109,26 +107,6 @@ impl Listing {
             + usize::from(hidden > 0)
             + usize::from(Self::has_header(va, doc))
             + 1
-    }
-
-    /// Which part of a row the line at `offset` within it belongs to.
-    fn part_at_offset(va: Va, doc: &Document, offset: usize) -> Part {
-        let (refs, hidden) = Self::xref_count(va, doc);
-        // The overflow notice sits above the references and is not one of them, so the
-        // cursor lands on the first real reference when it is there.
-        let notice = usize::from(hidden > 0);
-        let leading = refs.saturating_sub(1);
-        if offset < notice {
-            return Part::Xref(0);
-        }
-        let offset = offset - notice;
-        if offset < leading {
-            return Part::Xref(offset);
-        }
-        if Self::has_header(va, doc) && offset == leading {
-            return Part::Header;
-        }
-        Part::Body
     }
 
     /// How far into its own row the cursor sits, in lines.
@@ -395,31 +373,6 @@ impl Listing {
             return None;
         }
         doc.disassemble(self.cursor, 1).ok()?.into_iter().next()
-    }
-
-    pub fn click_row(&mut self, doc: &Document, row: u16) {
-        let Some(offset) = row.checked_sub(1) else {
-            return;
-        };
-        if offset >= self.height {
-            return;
-        }
-        // Click mapping walks rendered lines, since rows differ in height.
-        let mut remaining = usize::from(offset) + self.top_skip;
-        let mut va = self.top;
-        loop {
-            let height = Self::row_height(va, doc);
-            if remaining < height {
-                self.cursor = va;
-                self.part = Self::part_at_offset(va, doc, remaining);
-                return;
-            }
-            remaining -= height;
-            let Some(next) = doc.next_line(va) else {
-                return;
-            };
-            va = next;
-        }
     }
 
     pub fn render(
@@ -704,7 +657,7 @@ impl Listing {
         let named_style = Style::default()
             .fg(theme.symbol)
             .add_modifier(Modifier::BOLD);
-        let (text, style) = if let Some(f) = doc.functions().iter().find(|f| f.va == va) {
+        let (text, style) = if let Some(f) = doc.function_starting_at(va) {
             let style = if renamed.is_some() || f.is_named {
                 named_style
             } else {
@@ -1245,50 +1198,5 @@ mod tests {
             listing.top_skip > 0 || height <= rows,
             "the view must start inside the row"
         );
-    }
-
-    #[test]
-    fn row_geometry_agrees_with_what_is_rendered() {
-        let Some(doc) = document("macho-arm64") else {
-            return;
-        };
-        for f in doc.functions().iter().take(20) {
-            let height = Listing::row_height(f.va, &doc);
-            // Every line of the row must map back to a part, and the parts must cover it.
-            let parts: Vec<Part> = (0..height)
-                .map(|i| Listing::part_at_offset(f.va, &doc, i))
-                .collect();
-            assert_eq!(parts.len(), height);
-            assert_eq!(
-                parts.last().copied(),
-                Some(Part::Body),
-                "the body is always the last line of a row"
-            );
-        }
-    }
-
-    #[test]
-    fn part_offset_matches_part_at_offset() {
-        let Some(doc) = document("macho-arm64") else {
-            return;
-        };
-        for f in doc.functions().iter().take(20) {
-            let height = Listing::row_height(f.va, &doc);
-            for i in 0..height {
-                let part = Listing::part_at_offset(f.va, &doc, i);
-                let listing = Listing {
-                    cursor: f.va,
-                    part,
-                    ..Listing::new(f.va)
-                };
-                // The last cross-reference shares a line, so it maps to the header's
-                // offset rather than its own; everything else round-trips exactly.
-                let offset = listing.part_offset(&doc);
-                assert!(
-                    offset < height,
-                    "offset {offset} outside a {height}-line row"
-                );
-            }
-        }
     }
 }

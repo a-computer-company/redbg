@@ -5,9 +5,7 @@
 //! that redraws unconditionally at 60 fps is the classic way to burn a core doing nothing.
 
 use anyhow::Result;
-use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -27,8 +25,9 @@ use crate::terminal::TerminalGuard;
 use crate::theme::Theme;
 
 /// Which pane has the keyboard.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Focus {
+    #[default]
     Listing,
     Panel,
 }
@@ -72,6 +71,17 @@ struct DocumentView {
     decomp: Decompilations,
     carving: Carving,
     last_find: String,
+    /// Which pane the keyboard was in.
+    focus: Focus,
+    /// A half-typed goto, filter or rename. It belongs to the binary it was being typed
+    /// against — a filter left open on one and carried to the next narrows a list of things
+    /// the user has never seen, using words they typed about something else.
+    prompt: Option<Prompt>,
+    /// Dialogs that are about one document's contents: the instruction being edited, the
+    /// findings of a scan, the output of a command run against it.
+    patch_dialog: Option<crate::patch::PatchDialog>,
+    carve_dialog: Option<crate::carve::CarveDialog>,
+    output: Option<(String, Vec<String>, u16)>,
 }
 
 /// Five independent on/off switches is exactly what these are; packing them into flags
@@ -119,13 +129,17 @@ pub struct App {
     recent: Vec<String>,
     /// Bytes this binary's session occupies, and when that was last counted.
     ///
-    /// Cached: counting means walking a directory that can hold a Ghidra project and an
-    /// extracted filesystem, and Law 3 says nothing blocks the render. It is refreshed on
-    /// a timer rather than on every write, because the number only has to be roughly
-    /// right and the writes that move it are the slow ones anyway.
+    /// Counted on a worker and cached: the walk crosses a directory that can hold a Ghidra
+    /// project and an extracted filesystem, and Law 3 says nothing blocks the loop that
+    /// reads input. Refreshed on a timer rather than on every write, because the number
+    /// only has to be roughly right and the writes that move it are the slow ones anyway.
     session_size: Option<u64>,
     session_size_at: Option<Instant>,
+    /// The worker counting it, while one is out.
+    session_size_count: Option<std::sync::mpsc::Receiver<u64>>,
     tools: Vec<ToolRow>,
+    /// File ▸ Re-analyze, answered by the event loop.
+    reanalyze_request: bool,
     quit: bool,
     /// Set when the last document was closed rather than the program quit, so the caller
     /// knows to show the picker again instead of leaving.
@@ -182,7 +196,9 @@ impl App {
             recent: Vec::new(),
             session_size: None,
             session_size_at: None,
+            session_size_count: None,
             tools: survey_tools(),
+            reanalyze_request: false,
             quit: false,
             closed_last: false,
             open_request: false,
@@ -280,6 +296,11 @@ impl App {
             decomp: std::mem::take(&mut self.decomp),
             carving: std::mem::take(&mut self.carving),
             last_find: std::mem::take(&mut self.last_find),
+            focus: std::mem::take(&mut self.focus),
+            prompt: self.prompt.take(),
+            patch_dialog: self.patch_dialog.take(),
+            carve_dialog: self.carve_dialog.take(),
+            output: self.output.take(),
         };
         if let Some(slot) = self.views.get_mut(index) {
             *slot = Some(parked);
@@ -302,6 +323,11 @@ impl App {
         self.decomp = view.decomp;
         self.carving = view.carving;
         self.last_find = view.last_find;
+        self.focus = view.focus;
+        self.prompt = view.prompt;
+        self.patch_dialog = view.patch_dialog;
+        self.carve_dialog = view.carve_dialog;
+        self.output = view.output;
         if first_look {
             // Where this binary was last left, or its entry point the first time.
             let start = self
@@ -332,6 +358,53 @@ impl App {
             Ok(_) => self.remember_recent(),
             Err(e) => self.note(e.message().to_string(), true),
         }
+    }
+
+    /// Throw away everything derived from this binary and analyse it again.
+    ///
+    /// Marks stay. Everything else about a session is a record of what some tool said —
+    /// the analysis snapshot, cached pseudocode, cached carve results — and all of it can
+    /// be produced again from the file. That is what makes this safe to offer: it costs
+    /// time and nothing else.
+    ///
+    /// Called from the event loop rather than from the key handler, because re-analysing
+    /// draws the progress screen and that needs the terminal the loop owns.
+    fn reanalyze(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    ) -> Result<()> {
+        if let Err(e) = self.workspace.active().clear_derived() {
+            self.note(format!("could not clear: {}", e.message()), true);
+            return Ok(());
+        }
+        let index = self.workspace.active_index();
+        let options = redbg_engine::LoadOptions::default();
+        terminal.clear()?;
+        match crate::loading::reload(terminal, &mut self.workspace, index, &options, &self.theme) {
+            Ok(()) => {
+                // The view's own caches describe the analysis that was just thrown away.
+                self.decomp = redbg_engine::Decompilations::default();
+                self.carving = Carving::default();
+                if let Some(slot) = self.views.get_mut(index) {
+                    *slot = None;
+                }
+                let start = self
+                    .workspace
+                    .active()
+                    .last_cursor()
+                    .or_else(|| self.workspace.active().start_address())
+                    .unwrap_or(Va::ZERO);
+                self.listing = Listing::new(self.workspace.active().snap(start));
+                self.history.clear();
+                self.forward.clear();
+                self.apply_settings();
+                self.note("re-analysed — marks kept, everything else rebuilt", false);
+            }
+            Err(e) => self.note(format!("re-analyse failed: {e}"), true),
+        }
+        terminal.clear()?;
+        self.dirty = true;
+        Ok(())
     }
 
     /// Scan the active document for embedded files, on a worker thread.
@@ -421,9 +494,6 @@ impl App {
             .map_or_else(Theme::dark, |name| Theme::resolve(name));
         // Capture is a terminal mode, not a drawing decision, so it is set here rather than
         // read at each frame. Failing to set it is not worth interrupting the session for.
-        if crate::terminal::mouse_captured() != self.settings.mouse {
-            let _ = crate::terminal::set_mouse_capture(self.settings.mouse);
-        }
     }
 
     /// Write the chosen theme to the user's own config so every later session opens with it.
@@ -466,6 +536,9 @@ impl App {
             }
             Action::Settings => self.settings_dialog = Some(SettingsDialog::new()),
             Action::Carve => self.carve(),
+            // Answered by the event loop, which owns the terminal the progress screen draws
+            // to — the same arrangement as File ▸ Open.
+            Action::Reanalyze => self.reanalyze_request = true,
             Action::Help => self.help = true,
             Action::ToggleBytes => {
                 self.settings.show_bytes = !self.settings.show_bytes;
@@ -543,9 +616,16 @@ impl App {
                         return;
                     }
                 };
-                self.decomp.start(binary, work, provider);
+                // What to decompile first: the function being read, then the entry point.
+                // Everything still gets done, but the order decides whether the function on
+                // screen appears in a second or in a minute and a half.
+                let mut first = vec![self.listing.cursor.raw()];
+                if let Some(entry) = self.workspace.active().start_address() {
+                    first.push(entry.raw());
+                }
+                self.decomp.start(binary, work, provider, first);
                 self.note(
-                    format!("{name}: analysing — this takes a few seconds"),
+                    format!("{name}: analysing — this function first, then the rest"),
                     false,
                 );
             }
@@ -1040,11 +1120,30 @@ impl App {
     /// How often to recount the session directory.
     const SESSION_SIZE_EVERY: Duration = Duration::from_secs(3);
 
-    /// Recount the session's size, if it has been long enough.
+    /// Collect a count that has come back, or start one if it has been long enough.
     ///
-    /// Called from the event loop rather than the header: a directory walk belongs nowhere
-    /// near a render (Law 3), and the number only has to be roughly right.
+    /// The walk itself happens on a worker: it belongs nowhere near a render, and nowhere
+    /// near the loop that reads input either (Law 3). The number only has to be roughly
+    /// right, so a count still out is simply waited for.
     fn refresh_session_size(&mut self) {
+        // A count already out: take the answer whenever it lands, and start no other until
+        // it does.
+        if let Some(rx) = &self.session_size_count {
+            match rx.try_recv() {
+                Ok(size) => {
+                    self.session_size_count = None;
+                    if self.session_size != Some(size) {
+                        self.session_size = Some(size);
+                        self.dirty = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.session_size_count = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
         let due = self
             .session_size_at
             .is_none_or(|at| at.elapsed() >= Self::SESSION_SIZE_EVERY);
@@ -1052,11 +1151,7 @@ impl App {
             return;
         }
         self.session_size_at = Some(Instant::now());
-        let next = self.workspace.active().session_size();
-        if next != self.session_size {
-            self.session_size = next;
-            self.dirty = true;
-        }
+        self.session_size_count = self.workspace.active().session_size_worker();
     }
 
     /// Where the picker should start: beside the binary on screen, so "open the other one
@@ -1313,7 +1408,7 @@ fn run(path: Option<&std::path::Path>, options: &redbg_engine::LoadOptions) -> R
     first_run_setup()?;
     let config = redbg_engine::Config::load().unwrap_or_default();
     let theme = Theme::resolve(&config.ui.theme);
-    let mut guard = TerminalGuard::enter(config.ui.mouse)?;
+    let mut guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
@@ -1386,6 +1481,12 @@ fn start(
     event_loop(terminal, &mut app)
 }
 
+/// How many input events one frame may absorb before it has to draw.
+///
+/// High enough that a scroll flick or a burst of key repeat arrives as a single movement,
+/// low enough that input which never stops still leaves the screen updating.
+const MAX_COALESCED_EVENTS: u32 = 64;
+
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
@@ -1402,6 +1503,9 @@ fn event_loop(
             terminal.clear()?;
             app.dirty = true;
         }
+        if std::mem::take(&mut app.reanalyze_request) {
+            app.reanalyze(terminal)?;
+        }
         if app.dirty {
             terminal.draw(|frame| draw(frame, app))?;
             app.dirty = false;
@@ -1410,10 +1514,16 @@ fn event_loop(
         // otherwise the loop only wakes on input, which costs nothing when idle.
         // Background workers report in here; a running one also keeps the clock visible.
         app.refresh_session_size();
-        if app.decomp.poll() | app.carving.poll() {
+        // A run reports function by function, so this is two questions: is there something
+        // new to draw, and is it finished. Caching on every batch would rewrite the whole
+        // cache dozens of times during one run.
+        let decompiled = app.decomp.poll();
+        if decompiled.ended() {
             // A finished run is worth keeping: decompiling is the slowest thing redbg does,
             // and its result does not change for a fixed binary and tool version.
             app.persist_pseudocode();
+        }
+        if decompiled.changed() | app.carving.poll() {
             app.persist_carve();
             app.dirty = true;
         }
@@ -1429,11 +1539,26 @@ fn event_loop(
             Duration::from_millis(250)
         };
         if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => on_key(app, key),
-                Event::Mouse(m) => on_mouse(app, m),
-                Event::Resize(_, _) => app.dirty = true,
-                _ => {}
+            // Input arrives in bursts — a scroll wheel sends a flick as a dozen events, a
+            // held key repeats faster than a frame — so the whole burst is applied before
+            // drawing once. Drawing between each is what made scrolling crawl along behind
+            // the hand instead of landing where it stopped.
+            //
+            // Bounded, so a stream of input that never lets up cannot starve the redraw.
+            let mut budget = MAX_COALESCED_EVENTS;
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => on_key(app, key),
+                    Event::Paste(text) => on_paste(app, &text),
+                    Event::Resize(_, _) => app.dirty = true,
+                    _ => {}
+                }
+                budget -= 1;
+                // A modal that takes the terminal for itself gets the rest of the input,
+                // rather than this loop swallowing the keys meant for it.
+                if budget == 0 || app.quit || app.open_request || !event::poll(Duration::ZERO)? {
+                    break;
+                }
             }
         } else if animating {
             app.marquee = app.marquee.wrapping_add(1);
@@ -1445,6 +1570,51 @@ fn event_loop(
     } else {
         Exit::Quit
     })
+}
+
+/// Whether anything on screen is currently taking typed text.
+///
+/// What decides where a paste lands, and whether `Ctrl-V` means "paste" or keeps its usual
+/// job of paging down.
+fn text_field_open(app: &App) -> bool {
+    app.palette.is_some() || app.patch_dialog.is_some() || app.prompt.is_some()
+}
+
+/// Text arriving in one lump rather than as keystrokes.
+///
+/// Bracketed paste is on for the session, so the terminal's own paste — Cmd-V, and
+/// Ctrl-Shift-V on the platforms that spell it that way — arrives here as a single event.
+/// It was being dropped on the floor, which is why nothing could be pasted into any box.
+///
+/// Only the first line is taken, and control characters go with it. Every box here holds
+/// one line, and an address copied with its newline should fill the box rather than submit
+/// it or bury an escape sequence in it.
+fn on_paste(app: &mut App, text: &str) {
+    let line: String = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if line.is_empty() {
+        return;
+    }
+    app.dirty = true;
+    // The same order the modal stack is routed in, so a paste lands where a keystroke would.
+    if let Some(palette) = app.palette.as_mut() {
+        for c in line.chars() {
+            palette.push(c);
+        }
+    } else if let Some(dialog) = app.patch_dialog.as_mut() {
+        for c in line.chars() {
+            dialog.insert(c);
+        }
+    } else if let Some(prompt) = app.prompt.as_mut() {
+        prompt.input.push_str(&line);
+        prompt.error = None;
+        live_filter(app);
+    }
 }
 
 /// Route a key to whatever modal layer is on top, if any. Returns whether it was consumed.
@@ -1520,7 +1690,29 @@ pub(crate) fn page_alias(key: KeyEvent) -> KeyEvent {
     KeyEvent::new(code, key.modifiers.difference(KeyModifiers::CONTROL))
 }
 
+/// Ctrl-V inside a box that is being typed into: paste, rather than page down.
+///
+/// The terminal's own paste never gets this far — it arrives as a paste event — so this is
+/// for the terminals that hand the chord over instead of acting on it themselves.
+fn ctrl_v_pastes(app: &mut App, key: KeyEvent) -> bool {
+    if key.code != KeyCode::Char('v')
+        || !key.modifiers.contains(KeyModifiers::CONTROL)
+        || !text_field_open(app)
+    {
+        return false;
+    }
+    app.dirty = true;
+    match crate::clipboard::paste() {
+        Ok(text) => on_paste(app, &text),
+        Err(e) => app.note(format!("paste: {e}"), true),
+    }
+    true
+}
+
 fn on_key(app: &mut App, key: KeyEvent) {
+    if ctrl_v_pastes(app, key) {
+        return;
+    }
     let key = page_alias(key);
     app.dirty = true;
     if route_modal(app, key) {
@@ -1634,7 +1826,12 @@ fn on_enter(app: &mut App) {
         let cursor = app.listing.cursor;
         if let Some(va) = app.panel.selected_address(app.workspace.active(), cursor) {
             app.goto(va, true);
-            app.focus = Focus::Listing;
+            // The jump happens either way; the setting is only about where the keyboard
+            // ends up. Left where it was, a list can be walked entry by entry, looking at
+            // each one in the listing, without pressing Tab back into the panel every time.
+            if app.settings.panel_focuses_listing {
+                app.focus = Focus::Listing;
+            }
         } else {
             // Silence here reads as a broken key. Say why there is nowhere to go.
             app.note("this row has no address to jump to", true);
@@ -1864,36 +2061,6 @@ fn live_filter(app: &mut App) {
     }
     let text = prompt.input.clone();
     app.panel.set_filter(text);
-}
-
-fn on_mouse(app: &mut App, m: event::MouseEvent) {
-    app.dirty = true;
-    match m.kind {
-        MouseEventKind::ScrollDown => match app.focus {
-            Focus::Listing => app.listing.step(app.workspace.active(), 3),
-            Focus::Panel => app.panel_move(3),
-        },
-        MouseEventKind::ScrollUp => match app.focus {
-            Focus::Listing => app.listing.step(app.workspace.active(), -3),
-            Focus::Panel => app.panel_move(-3),
-        },
-        MouseEventKind::Down(MouseButton::Left) if m.row == 0 => {
-            match MenuBar::menu_at_column(m.column) {
-                Some(i) => app.menu.open_menu(i),
-                None => app.menu.close(),
-            }
-        }
-        MouseEventKind::Down(MouseButton::Left) => {
-            // Clicking a pane focuses it, and clicking a listing row selects that row.
-            if m.column >= app.listing.width {
-                app.focus = Focus::Panel;
-            } else {
-                app.focus = Focus::Listing;
-                app.listing.click_row(app.workspace.active(), m.row);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn draw(frame: &mut ratatui::Frame, app: &mut App) {
@@ -2516,22 +2683,113 @@ fn draw_document_tabs(frame: &mut ratatui::Frame, app: &App, area: Rect) {
         } else {
             format!(" {} ", tab.title())
         };
+        // Separators go between tabs, not after the last one — with nothing following it,
+        // a trailing bar reads as an empty tab.
+        if i > 0 {
+            spans.push(Span::styled("│", Style::default().fg(t.chrome)));
+        }
         spans.push(Span::styled(label, style));
-        spans.push(Span::styled("│", Style::default().fg(t.chrome)));
     }
-    spans.push(Span::styled(
-        format!("  {}", app.workspace.breadcrumb()),
-        Style::default().fg(t.comment_auto),
-    ));
+    // Only an extraction trail earns a place here. The active document's own name used to
+    // be repeated after the tabs, which the highlighted tab had already said.
+    if let Some(trail) = app.workspace.extraction_trail() {
+        spans.push(Span::styled(
+            format!("  {trail}"),
+            Style::default().fg(t.comment_auto),
+        ));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{App, Va};
+    use super::{App, Focus, Va, on_enter};
     use crate::panel::Tab;
     use redbg_engine::{LoadOptions, Origin, Workspace};
+
+    fn one_document() -> Option<App> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let only = dir.join("macho-x86_64");
+        if !only.exists() {
+            return None;
+        }
+        redbg_engine::isolate_for_tests();
+        let workspace = Workspace::open(&only, &LoadOptions::default()).ok()?;
+        Some(App::new(workspace))
+    }
+
+    /// Choosing a row in the panel goes to it. Where the keyboard is left afterwards is the
+    /// setting, and by default it is left where it was — so a list can be walked entry by
+    /// entry without pressing Tab back into it after every one.
+    #[test]
+    fn choosing_a_panel_row_goes_to_it_and_only_optionally_follows() {
+        let Some(mut app) = one_document() else {
+            return;
+        };
+        app.panel.show(Tab::Functions);
+        app.focus = Focus::Panel;
+        app.panel
+            .move_selection(app.workspace.active(), app.listing.cursor, 1);
+        let Some(target) = app
+            .panel
+            .selected_address(app.workspace.active(), app.listing.cursor)
+        else {
+            return;
+        };
+
+        assert!(!app.settings.panel_focuses_listing, "off by default");
+        on_enter(&mut app);
+        assert_eq!(app.listing.cursor, target, "the listing went there");
+        assert_eq!(app.focus, Focus::Panel, "and the keyboard stayed put");
+
+        app.settings.panel_focuses_listing = true;
+        app.focus = Focus::Panel;
+        on_enter(&mut app);
+        assert_eq!(app.listing.cursor, target);
+        assert_eq!(app.focus, Focus::Listing, "turned on, the keyboard follows");
+    }
+
+    /// Bracketed paste arrives as one event, not as keystrokes. It was being dropped, which
+    /// is why no box could be pasted into.
+    #[test]
+    fn a_paste_lands_in_whichever_box_is_taking_text() {
+        let Some(mut app) = one_document() else {
+            return;
+        };
+        // Nothing open: a paste has nowhere to go and must not go anywhere.
+        super::on_paste(&mut app, "0x1000");
+        assert!(app.prompt.is_none());
+
+        app.prompt = Some(super::Prompt {
+            label: "goto",
+            input: "0x".to_string(),
+            error: None,
+            kind: super::PromptKind::Goto,
+            subject: None,
+        });
+        super::on_paste(&mut app, "deadbeef");
+        assert_eq!(
+            app.prompt.as_ref().map(|p| p.input.as_str()),
+            Some("0xdeadbeef"),
+            "paste appends to what is already typed"
+        );
+
+        // One line, and no control characters: an address copied with its newline fills the
+        // box rather than submitting it.
+        app.prompt = Some(super::Prompt {
+            label: "goto",
+            input: String::new(),
+            error: None,
+            kind: super::PromptKind::Goto,
+            subject: None,
+        });
+        super::on_paste(&mut app, "0x1000\nsecond line\n");
+        assert_eq!(
+            app.prompt.as_ref().map(|p| p.input.as_str()),
+            Some("0x1000")
+        );
+    }
 
     fn two_documents() -> Option<App> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
@@ -2545,6 +2803,44 @@ mod tests {
             .ok()?;
         workspace.switch(0);
         Some(App::new(workspace))
+    }
+
+    /// A binary knows nothing about any other. Anything half-typed, open, or narrowed
+    /// belongs to the document it was aimed at — carrying a filter across means narrowing a
+    /// list of things the user has never seen, with words they typed about something else.
+    #[test]
+    fn an_open_filter_does_not_follow_you_into_another_binary() {
+        let Some(mut app) = two_documents() else {
+            return;
+        };
+        app.panel.show(Tab::Strings);
+        app.focus = super::Focus::Panel;
+        app.panel.set_filter("secret");
+        app.prompt = Some(super::Prompt {
+            label: "filter",
+            input: "secret".to_string(),
+            error: None,
+            kind: super::PromptKind::Filter,
+            subject: None,
+        });
+
+        app.switch_document(1);
+        assert!(app.prompt.is_none(), "the box came with us");
+        assert_eq!(app.panel.filter(), "", "and so did what it had narrowed");
+        assert_eq!(
+            app.focus,
+            super::Focus::Listing,
+            "a fresh binary starts in its listing"
+        );
+
+        // And coming back restores what was left, rather than losing it.
+        app.switch_document(0);
+        assert_eq!(
+            app.prompt.as_ref().map(|p| p.input.as_str()),
+            Some("secret")
+        );
+        assert_eq!(app.panel.filter(), "secret");
+        assert_eq!(app.focus, super::Focus::Panel);
     }
 
     #[test]

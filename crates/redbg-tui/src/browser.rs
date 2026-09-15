@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -52,11 +52,15 @@ impl Row {
     }
 }
 
-/// Which list the keys are driving.
+/// Which part of the screen the keys are driving.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Side {
     Tree,
     Recent,
+    /// The path above the tree, being typed into. Reached by pressing `\u{2191}` off the top
+    /// of the tree, because somewhere you already know the path to is not somewhere you
+    /// should have to walk to a level at a time.
+    Path,
 }
 
 #[derive(Debug)]
@@ -69,6 +73,9 @@ pub struct Browser {
     recent: Vec<PathBuf>,
     recent_selected: usize,
     side: Side,
+    /// The path being typed, and where the caret is in it, in characters.
+    path_input: String,
+    path_caret: usize,
     error: Option<String>,
 }
 
@@ -84,6 +91,8 @@ impl Browser {
             recent,
             recent_selected: 0,
             side: Side::Tree,
+            path_input: String::new(),
+            path_caret: 0,
             error: None,
         };
         browser.rebuild();
@@ -111,6 +120,7 @@ impl Browser {
         let (count, cursor) = match self.side {
             Side::Tree => (self.rows.len(), &mut self.selected),
             Side::Recent => (self.recent.len(), &mut self.recent_selected),
+            Side::Path => return,
         };
         if count == 0 {
             return;
@@ -171,6 +181,103 @@ impl Browser {
         self.expanded.clear();
         self.rebuild();
         self.selected = self.rows.iter().position(|r| r.path == was).unwrap_or(0);
+    }
+
+    /// Begin typing the path, seeded with the directory on show.
+    ///
+    /// Seeded rather than blank: the common edit is to the tail of a path you can already
+    /// see, and retyping the whole thing to change the last component is no improvement on
+    /// walking there.
+    fn edit_path(&mut self) {
+        self.path_input = self.root.display().to_string();
+        self.path_caret = self.path_input.chars().count();
+        self.side = Side::Path;
+    }
+
+    fn leave_path(&mut self) {
+        self.side = Side::Tree;
+    }
+
+    fn caret_byte(&self) -> usize {
+        self.path_input
+            .char_indices()
+            .nth(self.path_caret)
+            .map_or(self.path_input.len(), |(i, _)| i)
+    }
+
+    fn path_insert(&mut self, c: char) {
+        let at = self.caret_byte();
+        self.path_input.insert(at, c);
+        self.path_caret += 1;
+    }
+
+    /// Backspace: remove the character before the caret.
+    fn path_backspace(&mut self) {
+        let Some(prev) = self.path_caret.checked_sub(1) else {
+            return;
+        };
+        if let Some((at, _)) = self.path_input.char_indices().nth(prev) {
+            self.path_input.remove(at);
+            self.path_caret = prev;
+        }
+    }
+
+    /// Delete: remove the character under the caret.
+    fn path_delete(&mut self) {
+        let at = self.caret_byte();
+        if at < self.path_input.len() {
+            self.path_input.remove(at);
+        }
+    }
+
+    /// Insert pasted text at the caret, first line only — the field holds one path, and a
+    /// path copied with its newline should fill the box rather than submit it.
+    fn paste(&mut self, text: &str) {
+        if self.side != Side::Path {
+            return;
+        }
+        for c in text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+        {
+            self.path_insert(c);
+        }
+    }
+
+    fn path_move(&mut self, delta: i64) {
+        let last = i64::try_from(self.path_input.chars().count()).unwrap_or(0);
+        let here = i64::try_from(self.path_caret).unwrap_or(0);
+        self.path_caret = usize::try_from((here + delta).clamp(0, last)).unwrap_or(0);
+    }
+
+    /// Enter on the path: go there, or say why not.
+    ///
+    /// A file is opened rather than refused. Someone who typed a path to a binary has
+    /// already said what they want, and making them press \u{2193} and Enter again to confirm
+    /// it would be pedantry.
+    fn go_to_typed_path(&mut self) -> Option<PathBuf> {
+        let typed = expand_home(self.path_input.trim());
+        if typed.as_os_str().is_empty() {
+            self.error = Some("type a path to go to".to_string());
+            return None;
+        }
+        if typed.is_file() {
+            return Some(typed);
+        }
+        if !typed.is_dir() {
+            self.error = Some(format!("{} does not exist", typed.display()));
+            return None;
+        }
+        self.root = typed;
+        self.expanded.clear();
+        self.rebuild();
+        self.selected = 0;
+        self.scroll = 0;
+        self.side = Side::Tree;
+        None
     }
 
     /// Enter: a directory expands, a file is the answer.
@@ -237,12 +344,16 @@ pub fn run(
         if !event::poll(Duration::from_millis(200))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => key,
+            // The terminal's own paste, which is how a path gets in here without being
+            // retyped. Anywhere but the path field there is nothing to paste into.
+            Event::Paste(text) => {
+                browser.paste(&text);
+                continue;
+            }
+            _ => continue,
         };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
         match handle(&mut browser, key) {
             Outcome::Continue => {}
             Outcome::Quit => return Ok(None),
@@ -257,11 +368,75 @@ enum Outcome {
     Open(PathBuf),
 }
 
+/// Keys while the path is being typed.
+///
+/// Every printable character is text, including `q` and `j`: a field that quits when you
+/// type a directory called `qt` is not a field.
+fn handle_path(browser: &mut Browser, key: KeyEvent) -> Outcome {
+    browser.error = None;
+    match key.code {
+        KeyCode::Esc | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => browser.leave_path(),
+        KeyCode::Left => browser.path_move(-1),
+        KeyCode::Right => browser.path_move(1),
+        KeyCode::Home => browser.path_move(i64::MIN / 2),
+        KeyCode::End => browser.path_move(i64::MAX / 2),
+        KeyCode::Backspace => browser.path_backspace(),
+        KeyCode::Delete => browser.path_delete(),
+        // The field opens seeded with the directory on show, so replacing it outright is at
+        // least as common as editing it. Ctrl-U is what a shell line does.
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            browser.path_input.clear();
+            browser.path_caret = 0;
+        }
+        // For terminals that hand the chord over rather than pasting themselves.
+        KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            match crate::clipboard::paste() {
+                Ok(text) => browser.paste(&text),
+                Err(e) => browser.error = Some(format!("paste: {e}")),
+            }
+        }
+        KeyCode::Char(c) => browser.path_insert(c),
+        KeyCode::Enter => {
+            if let Some(path) = browser.go_to_typed_path() {
+                return Outcome::Open(path);
+            }
+        }
+        _ => {}
+    }
+    Outcome::Continue
+}
+
+/// `~` and `~/thing` against the home directory. Left alone when there is no home to
+/// resolve it against, so the failure is "no such directory" rather than a silent guess.
+fn expand_home(text: &str) -> PathBuf {
+    let Some(rest) = text.strip_prefix('~') else {
+        return PathBuf::from(text);
+    };
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return PathBuf::from(text);
+    };
+    match rest.strip_prefix('/') {
+        Some(tail) => home.join(tail),
+        None if rest.is_empty() => home,
+        None => PathBuf::from(text),
+    }
+}
+
 fn handle(browser: &mut Browser, key: KeyEvent) -> Outcome {
+    // The path field is a text field, so it is answered before anything that reads a bare
+    // letter as a movement — otherwise `/usr/local` would page around instead of typing.
+    if browser.side == Side::Path {
+        return handle_path(browser, key);
+    }
     let key = crate::app::page_alias(key);
     browser.error = None;
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return Outcome::Quit,
+        // Off the top of the tree is the path above it, which is the one thing on this
+        // screen that is neither a file nor a directory but leads to both.
+        KeyCode::Up | KeyCode::Char('k') if browser.side == Side::Tree && browser.selected == 0 => {
+            browser.edit_path();
+        }
         KeyCode::Up | KeyCode::Char('k') => browser.move_selection(-1),
         KeyCode::Down | KeyCode::Char('j') => browser.move_selection(1),
         KeyCode::PageUp => browser.move_selection(-10),
@@ -310,35 +485,36 @@ fn draw(frame: &mut ratatui::Frame<'_>, browser: &mut Browser, theme: &Theme) {
                     .fg(theme.symbol)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from(Span::styled(
-                format!("  {}", browser.root.display()),
-                Style::default().fg(theme.comment_auto),
-            )),
+            path_line(browser, theme, header.width),
         ]),
         header,
     );
 
-    // The recent list only earns its column when there is something in it.
-    let panes = if browser.recent.is_empty() {
-        vec![body]
+    // Recent on the left, the tree on the right. The recent list only earns its column when
+    // there is something in it, and the tree takes the whole width when it does not.
+    let (recent_area, tree_area) = if browser.recent.is_empty() {
+        (None, body)
     } else {
-        Layout::default()
+        let [recent, tree] = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-            .split(body)
-            .to_vec()
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .areas(body);
+        (Some(recent), tree)
     };
-
-    if let Some(tree) = panes.first() {
-        draw_tree(frame, browser, theme, *tree);
+    if let Some(recent) = recent_area {
+        draw_recent(frame, browser, theme, recent);
     }
-    if let Some(recent) = panes.get(1) {
-        draw_recent(frame, browser, theme, *recent);
-    }
+    draw_tree(frame, browser, theme, tree_area);
 
-    let hint = match &browser.error {
-        Some(error) => format!("  {error}"),
-        None => "  ↑↓ move   → open   ← up   ⏎ load   Tab recent   q quit".to_string(),
+    let hint = match (&browser.error, browser.side) {
+        (Some(error), _) => format!("  {error}"),
+        (None, Side::Path) => {
+            "  type a path   ←→ move   ⌫ delete   Ctrl-U clear   ⏎ go there   Esc back".to_string()
+        }
+        (None, _) => {
+            "  ↑↓ move   → open   ← up   ⏎ load   ↑ at the top edits the path   Tab recent   q quit"
+                .to_string()
+        }
     };
     let style = if browser.error.is_some() {
         Style::default().fg(theme.error)
@@ -348,11 +524,49 @@ fn draw(frame: &mut ratatui::Frame<'_>, browser: &mut Browser, theme: &Theme) {
     frame.render_widget(Paragraph::new(Span::styled(hint, style)), footer);
 }
 
+/// The directory on show, as a line of text or as the field being typed into.
+///
+/// `width` is the room the line has, because a path is routinely longer than the terminal
+/// and the field scrolls to keep the caret in view. Typing the tail of a path whose caret
+/// has run off the right edge is typing blind.
+fn path_line(browser: &Browser, theme: &Theme, width: u16) -> Line<'static> {
+    if browser.side != Side::Path {
+        return Line::from(Span::styled(
+            format!("  {}", browser.root.display()),
+            Style::default().fg(theme.comment_auto),
+        ));
+    }
+    let chars: Vec<char> = browser.path_input.chars().collect();
+    // Two for the indent, one for the caret itself.
+    let room = usize::from(width).saturating_sub(3).max(8);
+    // The window ends at the caret, so the newest character typed is always the last one
+    // shown. `…` marks the head that scrolled off, so a truncated path never reads as a
+    // shorter one.
+    let start = (browser.path_caret + 1).saturating_sub(room);
+    let elided = start > 0;
+    let visible = chars.get(start..).unwrap_or(&[]);
+    let split = browser.path_caret.saturating_sub(start);
+    let before: String = visible.iter().take(split).collect();
+    let after: String = visible.iter().skip(split).take(room - split).collect();
+
+    let typed = Style::default().fg(theme.symbol);
+    let mut spans = vec![Span::styled(
+        if elided { " \u{2026}" } else { "  " },
+        Style::default().fg(theme.comment_auto),
+    )];
+    spans.push(Span::styled(before, typed));
+    spans.push(Span::styled(
+        "\u{2588}",
+        Style::default().fg(theme.cursor_bg),
+    ));
+    spans.push(Span::styled(after, typed));
+    Line::from(spans)
+}
+
 fn draw_tree(frame: &mut ratatui::Frame<'_>, browser: &mut Browser, theme: &Theme, area: Rect) {
-    let title = if browser.side == Side::Tree {
-        " files "
-    } else {
-        " files (Tab) "
+    let title = match browser.side {
+        Side::Tree => " files ",
+        _ => " files (Tab) ",
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -529,6 +743,213 @@ mod tests {
         browser.go_up();
         assert_eq!(browser.root, dir.path());
         assert_eq!(browser.selected_row().map(Row::label), Some("sub".into()));
+    }
+
+    /// Up off the top of the tree is how the path is reached, and it must arrive seeded and
+    /// with the caret at the end rather than empty.
+    #[test]
+    fn arrowing_up_off_the_top_of_the_tree_edits_the_path() {
+        let dir = Fixture::new("5");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        assert_eq!(browser.selected, 0, "starts on the `..` row");
+
+        let up = KeyEvent::from(KeyCode::Up);
+        assert!(matches!(handle(&mut browser, up), Outcome::Continue));
+        assert_eq!(browser.side, Side::Path);
+        assert_eq!(browser.path_input, dir.path().display().to_string());
+        assert_eq!(browser.path_caret, browser.path_input.chars().count());
+
+        // And Esc puts it back without moving anything.
+        handle(&mut browser, KeyEvent::from(KeyCode::Esc));
+        assert_eq!(browser.side, Side::Tree);
+        assert_eq!(browser.root, dir.path());
+    }
+
+    /// Ctrl-U clears the seeded path, so replacing it outright is one key rather than forty
+    /// backspaces.
+    #[test]
+    fn ctrl_u_clears_the_field() {
+        let dir = Fixture::new("11");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        browser.edit_path();
+        assert!(!browser.path_input.is_empty(), "seeded with the root");
+
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        handle(&mut browser, ctrl_u);
+        assert_eq!(browser.path_input, "");
+        assert_eq!(browser.path_caret, 0);
+        // A plain `u` is still text.
+        handle(&mut browser, KeyEvent::from(KeyCode::Char('u')));
+        assert_eq!(browser.path_input, "u");
+    }
+
+    /// Letters that are movements everywhere else on this screen are text here.
+    #[test]
+    fn the_path_field_takes_every_character_including_q_and_j() {
+        let dir = Fixture::new("6");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        browser.edit_path();
+        browser.path_input.clear();
+        browser.path_caret = 0;
+
+        for c in "qjkhl".chars() {
+            let out = handle(&mut browser, KeyEvent::from(KeyCode::Char(c)));
+            assert!(matches!(out, Outcome::Continue), "{c} must not quit");
+        }
+        assert_eq!(browser.path_input, "qjkhl");
+        assert_eq!(browser.side, Side::Path, "still editing");
+    }
+
+    #[test]
+    fn the_caret_moves_and_deletes_where_it_is() {
+        let dir = Fixture::new("7");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        browser.edit_path();
+        browser.path_input = "/usr/local".to_string();
+        browser.path_caret = 10;
+
+        handle(&mut browser, KeyEvent::from(KeyCode::Backspace));
+        assert_eq!(browser.path_input, "/usr/loca");
+
+        handle(&mut browser, KeyEvent::from(KeyCode::Home));
+        assert_eq!(browser.path_caret, 0);
+        handle(&mut browser, KeyEvent::from(KeyCode::Delete));
+        assert_eq!(
+            browser.path_input, "usr/loca",
+            "delete takes what is under it"
+        );
+
+        handle(&mut browser, KeyEvent::from(KeyCode::Right));
+        handle(&mut browser, KeyEvent::from(KeyCode::Char('X')));
+        assert_eq!(browser.path_input, "uXsr/loca", "insert lands at the caret");
+
+        // Backspace at the start has nothing to take and must not panic.
+        handle(&mut browser, KeyEvent::from(KeyCode::Home));
+        handle(&mut browser, KeyEvent::from(KeyCode::Backspace));
+        assert_eq!(browser.path_input, "uXsr/loca");
+    }
+
+    /// Enter is the whole point: a typed directory becomes the root.
+    #[test]
+    fn a_typed_directory_is_where_the_tree_goes() {
+        let dir = Fixture::new("8");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        browser.edit_path();
+        browser.path_input = dir.path().join("sub").display().to_string();
+
+        assert!(matches!(
+            handle(&mut browser, KeyEvent::from(KeyCode::Enter)),
+            Outcome::Continue
+        ));
+        assert_eq!(browser.root, dir.path().join("sub"));
+        assert_eq!(browser.side, Side::Tree, "and hands the keys back");
+        let labels: Vec<String> = browser.rows.iter().map(Row::label).collect();
+        assert_eq!(labels, vec!["..", "inner.bin"], "{labels:?}");
+    }
+
+    /// A typed path to a binary is an answer, not a detour through its directory.
+    #[test]
+    fn a_typed_file_opens_it() {
+        let dir = Fixture::new("9");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        browser.edit_path();
+        browser.path_input = dir.path().join("a.bin").display().to_string();
+        let opened = match handle(&mut browser, KeyEvent::from(KeyCode::Enter)) {
+            Outcome::Open(p) => Some(p),
+            Outcome::Continue | Outcome::Quit => None,
+        };
+        assert_eq!(opened, Some(dir.path().join("a.bin")));
+    }
+
+    /// A path that is not there has to say so rather than silently staying put.
+    #[test]
+    fn a_path_that_does_not_exist_says_so_and_changes_nothing() {
+        let dir = Fixture::new("10");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        browser.edit_path();
+        browser.path_input = dir.path().join("nowhere").display().to_string();
+        handle(&mut browser, KeyEvent::from(KeyCode::Enter));
+        assert!(browser.error.is_some(), "no complaint about a bad path");
+        assert_eq!(browser.root, dir.path(), "and the tree stayed put");
+        assert_eq!(browser.side, Side::Path, "still editing, to fix the typo");
+    }
+
+    /// A path longer than the terminal has to scroll, or the field is unusable for exactly
+    /// the paths someone would rather type than walk to.
+    #[test]
+    fn a_long_path_scrolls_to_keep_the_caret_in_view() {
+        let dir = Fixture::new("12");
+        let mut browser = Browser::new(dir.path().to_path_buf(), Vec::new());
+        browser.edit_path();
+        browser.path_input = "/a/very/long/path/that/will/not/fit/in/the/window".to_string();
+        browser.path_caret = browser.path_input.chars().count();
+
+        let text: String = path_line(&browser, &Theme::dark(), 24)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.chars().count() <= 24, "overflows the line: {text:?}");
+        assert!(
+            text.ends_with('\u{2588}'),
+            "the caret must be visible: {text:?}"
+        );
+        assert!(
+            text.contains("window"),
+            "shows the tail being typed: {text:?}"
+        );
+        assert!(text.starts_with(" \u{2026}"), "says it was cut: {text:?}");
+
+        // Back at the start, the head is shown and nothing is elided.
+        browser.path_caret = 0;
+        let text: String = path_line(&browser, &Theme::dark(), 24)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.starts_with("  \u{2588}/a/very"), "{text:?}");
+        assert!(text.chars().count() <= 24, "{text:?}");
+    }
+
+    #[test]
+    fn a_leading_tilde_resolves_against_home() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let Some(home) = home else { return };
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/src"), home.join("src"));
+        assert_eq!(expand_home("/etc"), PathBuf::from("/etc"));
+        // Not a home reference, so it is left exactly as typed.
+        assert_eq!(expand_home("~user/x"), PathBuf::from("~user/x"));
+    }
+
+    #[test]
+    #[ignore = "prints the picker: cargo test -p redbg-tui browser_preview -- --ignored --nocapture"]
+    fn browser_preview() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let dir = Fixture::new("preview");
+        let recent = vec![
+            PathBuf::from("/usr/local/bin/redbg"),
+            PathBuf::from("/tmp/gobin/gobin"),
+        ];
+        for editing in [false, true] {
+            let mut browser = Browser::new(dir.path().to_path_buf(), recent.clone());
+            if editing {
+                browser.edit_path();
+            }
+            let mut term = Terminal::new(TestBackend::new(96, 14)).unwrap();
+            let theme = Theme::dark();
+            term.draw(|f| draw(f, &mut browser, &theme)).unwrap();
+            let buf = term.backend().buffer().clone();
+            println!("--- editing: {editing} ---");
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol))
+                    .collect();
+                println!("|{}|", row.trim_end());
+            }
+            println!();
+        }
     }
 
     #[test]

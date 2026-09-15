@@ -134,7 +134,7 @@ impl Decoder for CapstoneDecoder {
             Flow::Jump(to) | Flow::CondJump(to) => refs.push(Ref::new(to, RefKind::Jump)),
             _ => {}
         }
-        if let Some(data) = pc_relative_ref(self.arch, va, len, mnemonic, &detail) {
+        if let Some(data) = data_ref(self.arch, va, len, mnemonic, flow, &detail) {
             refs.push(data);
         }
 
@@ -390,37 +390,69 @@ fn is_conditional(arch: Arch, insn_id: u32, mnemonic: &str, detail: &InsnDetail)
 /// operand is an opaque offset. aarch64's `adrp` gives only the page; pairing it with the
 /// following `add`/`ldr` needs two instructions and so happens in analysis (Phase 2) — the
 /// page address is recorded here so that pass has something to build on.
-fn pc_relative_ref(
+/// Where an instruction reaches for data, for the reference graph.
+///
+/// The architectures get at data three different ways, and all three have to be read or a
+/// string looks like something nothing points at:
+///
+/// - **x86-64** addresses data relative to the program counter: `[rip + disp]`.
+/// - **32-bit x86** has no such mode, so the address is in the encoding itself — either a
+///   memory operand with no registers in it (`ds:0x4b1045`) or a bare immediate that `push`
+///   hands to a function (`push offset str`). Reading only the first form, and only for
+///   x86-64, is what left every 32-bit binary with no data references at all.
+/// - **aarch64** needs two instructions; this reports the `adrp` half and the caller pairs
+///   it with the `add`/`ldr` that follows.
+///
+/// An immediate is a *candidate* rather than a reference: any constant can look like an
+/// address. The caller keeps the ones that land in the image and drops the rest, which is
+/// the only place that can tell the difference.
+fn data_ref(
     arch: Arch,
     va: Va,
     len: u8,
     mnemonic: &str,
+    flow: Flow,
     detail: &InsnDetail,
 ) -> Option<Ref> {
     match arch {
-        Arch::X86_64 => {
+        Arch::X86 | Arch::X86_64 => {
             let ArchDetail::X86Detail(d) = detail.arch_detail() else {
                 return None;
             };
+            // `lea` takes the address of a thing; everything else touches the thing itself.
+            let kind = if mnemonic.trim() == "lea" {
+                RefKind::Pointer
+            } else {
+                RefKind::Read
+            };
+            let rip = capstone::RegId(u16::try_from(x86::X86Reg::X86_REG_RIP).unwrap_or(0));
+            let none = capstone::RegId(u16::try_from(x86::X86Reg::X86_REG_INVALID).unwrap_or(0));
             for op in d.operands() {
                 let x86::X86OperandType::Mem(mem) = op.op_type else {
                     continue;
                 };
-                let rip = u16::try_from(x86::X86Reg::X86_REG_RIP).unwrap_or(0);
-                if mem.base() != capstone::RegId(rip) {
-                    continue;
+                if mem.base() == rip {
+                    // rip-relative displacement is from the *end* of the instruction.
+                    let base = va.raw().wrapping_add(u64::from(len));
+                    return Some(Ref::new(Va(base.wrapping_add_signed(mem.disp())), kind));
                 }
-                // rip-relative displacement is from the *end* of the instruction.
-                let base = va.raw().wrapping_add(u64::from(len));
-                let target = base.wrapping_add_signed(mem.disp());
-                let kind = if mnemonic.trim() == "lea" {
-                    RefKind::Pointer
-                } else {
-                    RefKind::Read
-                };
-                return Some(Ref::new(Va(target), kind));
+                // No base and no index: the displacement is the whole address. This is how
+                // 32-bit code names a global.
+                if mem.base() == none && mem.index() == none && mem.disp() != 0 {
+                    return Some(Ref::new(Va(mem.disp().cast_unsigned()), kind));
+                }
             }
-            None
+            // A branch's immediate is its target and is already reported as control flow;
+            // reporting it again here would double every call in the graph.
+            if !matches!(flow, Flow::Fallthrough) {
+                return None;
+            }
+            d.operands().find_map(|op| match op.op_type {
+                x86::X86OperandType::Imm(v) => u64::try_from(v)
+                    .ok()
+                    .map(|addr| Ref::new(Va(addr), RefKind::Pointer)),
+                _ => None,
+            })
         }
         Arch::Aarch64 if mnemonic.trim() == "adrp" => {
             let ArchDetail::Arm64Detail(d) = detail.arch_detail() else {

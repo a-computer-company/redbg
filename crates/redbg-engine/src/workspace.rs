@@ -111,6 +111,33 @@ impl Workspace {
         Ok(self.active)
     }
 
+    /// Re-open the document in `index` from its file, with a watcher so a cold analysis can
+    /// show progress and be cancelled.
+    ///
+    /// The tab keeps its place and its origin: this is the same binary being looked at
+    /// again, not a new one. The old document is only dropped once the new one exists, so a
+    /// failed reload leaves the tab as it was rather than closing it.
+    pub fn reload_watched(
+        &mut self,
+        index: usize,
+        options: &LoadOptions,
+        monitor: &redbg_analysis::Monitor,
+    ) -> Result<()> {
+        let Some(tab) = self.tabs.get(index) else {
+            return Err(RedbgError::new(
+                ErrorCode::InvalidArgument,
+                format!("no document at tab {index}"),
+            ));
+        };
+        let path = tab.doc.image().path().to_path_buf();
+        let origin = tab.origin.clone();
+        let doc = Document::open_watched(&path, options, monitor)?;
+        if let Some(slot) = self.tabs.get_mut(index) {
+            *slot = Tab { doc, origin };
+        }
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.tabs.len()
     }
@@ -189,6 +216,17 @@ impl Workspace {
     }
 
     /// How the active document was reached: `firmware.bin → 0x4a000 squashfs → busybox`.
+    /// The trail, but only when it says something a tab strip does not.
+    ///
+    /// A document opened straight from a file is its own breadcrumb, and the tab bearing
+    /// its name is already highlighted — repeating it beside the tabs is noise. A document
+    /// carved out of another one is the case worth a line: which binary it came from, and
+    /// at what offset.
+    pub fn extraction_trail(&self) -> Option<String> {
+        let tab = self.tabs.get(self.active)?;
+        matches!(tab.origin, Origin::ExtractedFrom { .. }).then(|| self.breadcrumb())
+    }
+
     pub fn breadcrumb(&self) -> String {
         let mut parts = Vec::new();
         let mut index = Some(self.active);

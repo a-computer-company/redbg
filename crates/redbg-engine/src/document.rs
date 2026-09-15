@@ -14,6 +14,7 @@ use redbg_model::{
     Va,
 };
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 
 /// Bytes as a hex string, for a mark's text.
 fn hex(bytes: &[u8]) -> String {
@@ -61,6 +62,12 @@ pub struct Document {
     redo_stack: Vec<Change>,
     /// Names set aside by a swap, so swapping again restores them.
     swapped: std::collections::BTreeMap<u64, String>,
+    /// Indices of the symbols that have an address, ascending by it.
+    ///
+    /// The status bar names the nearest symbol to the cursor on every frame, which over a
+    /// symbol table the size of a Go binary's is a scan worth doing once rather than sixty
+    /// times a second. Built on first use, because most sessions never ask.
+    symbol_order: std::sync::OnceLock<Vec<u32>>,
 }
 
 /// One annotation change, and what it replaced.
@@ -354,6 +361,7 @@ impl Document {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             swapped: std::collections::BTreeMap::new(),
+            symbol_order: std::sync::OnceLock::new(),
         })
     }
 
@@ -380,17 +388,48 @@ impl Document {
     }
 
     /// Where a provider may keep its working files for this session.
+    /// Throw away everything derived from the binary, keeping everything the user made.
+    ///
+    /// What "re-analyse" means: the analysis snapshot, the cached pseudocode, the cached
+    /// carve results and the decompiler's scratch directory all go, because all of them can
+    /// be produced again from the file. Marks and types stay, because they cannot —
+    /// they are the reason the session exists.
+    ///
+    /// Extracted files are left alone. They are output the user asked for rather than a
+    /// cache, and a button that quietly deleted them would be a trap.
+    pub fn clear_derived(&self) -> Result<()> {
+        if let Some(db) = &self.session {
+            db.clear_derived()?;
+        }
+        let Some(dir) = &self.session_dir else {
+            return Ok(());
+        };
+        let _ = std::fs::remove_file(crate::snapshot::path_in(dir));
+        let _ = std::fs::remove_dir_all(dir.join("decompiler"));
+        let _ = std::fs::remove_dir_all(redbg_session::SessionPaths::from_root(dir).ghidra_dir());
+        Ok(())
+    }
+
     pub fn work_dir(&self) -> PathBuf {
         self.session_dir.clone().unwrap_or_else(std::env::temp_dir)
     }
 
-    /// Bytes this binary's session occupies on disk.
+    /// Count the bytes this binary's session occupies on disk, on a worker, handing back
+    /// where the answer will land.
     ///
     /// `None` when there is no session — which is a different thing from an empty one, and
     /// the header should say so rather than showing a confident zero.
-    pub fn session_size(&self) -> Option<u64> {
-        let dir = self.session_dir.as_deref()?;
-        Some(redbg_session::SessionPaths::from_root(dir).size_on_disk())
+    ///
+    /// On a worker because the count is a directory walk, and a session that has extracted
+    /// a filesystem image holds tens of thousands of files. Doing that on the loop that
+    /// reads input stalls every keystroke that arrives during it (Law 3).
+    pub fn session_size_worker(&self) -> Option<Receiver<u64>> {
+        let dir = self.session_dir.clone()?;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(redbg_session::SessionPaths::from_root(&dir).size_on_disk());
+        });
+        Some(rx)
     }
 
     /// This binary's session directory, if it has one.
@@ -429,10 +468,7 @@ impl Document {
             .collect();
 
         let body = self
-            .analysis
-            .functions
-            .iter()
-            .find(|f| f.va == va)
+            .function_starting_at(va)
             .map(|f| (f.va, f.va.offset(f.size.unwrap_or(UNKNOWN_EXTENT_LIMIT))));
         match body {
             Some((start, end)) => out.extend(
@@ -1098,6 +1134,19 @@ impl Document {
         // is no boundary to snap to and the address the user asked for is the one they
         // want to see at the top of a row.
         if self.is_code(va) { self.snap(va) } else { va }
+    }
+
+    /// The function whose entry is exactly `va`, if there is one.
+    ///
+    /// Binary search rather than a scan: the listing asks this of every row it draws, and
+    /// walking ninety thousand functions per row is what made scrolling a Go binary crawl.
+    pub fn function_starting_at(&self, va: Va) -> Option<&redbg_analysis::Function> {
+        let i = self
+            .analysis
+            .functions
+            .binary_search_by_key(&va.raw(), |f| f.va.raw())
+            .ok()?;
+        self.analysis.functions.get(i)
     }
 
     /// The function containing `va`, if any.
@@ -2114,12 +2163,28 @@ impl Document {
     /// The nearest symbol at or before `va`, with the distance past it. This is what turns a
     /// bare address into `main+0x1c`.
     pub fn nearest_symbol(&self, va: Va) -> Option<(&Symbol, u64)> {
-        self.symbols()
-            .iter()
-            .filter(|s| !s.is_import && s.va.raw() <= va.raw())
-            .map(|s| (s, va.raw() - s.va.raw()))
-            // Ties go to the closest; among equals, prefer the first.
-            .min_by_key(|(_, d)| *d)
+        let order = self.symbol_order.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.image.symbols.len())
+                .filter(|i| self.image.symbols.get(*i).is_some_and(|s| !s.is_import))
+                .filter_map(|i| u32::try_from(i).ok())
+                .collect();
+            order.sort_by_key(|i| self.nth_symbol(*i).map_or(u64::MAX, |s| s.va.raw()));
+            order
+        });
+        // The last symbol at or below `va`, and then the first of however many share that
+        // address — the same one the scan this replaced settled on.
+        let past =
+            order.partition_point(|i| self.nth_symbol(*i).is_some_and(|s| s.va.raw() <= va.raw()));
+        let addr = self.nth_symbol(*order.get(past.checked_sub(1)?)?)?.va.raw();
+        let first = order
+            .get(..past)?
+            .partition_point(|i| self.nth_symbol(*i).is_some_and(|s| s.va.raw() < addr));
+        let sym = self.nth_symbol(*order.get(first)?)?;
+        Some((sym, va.raw().saturating_sub(sym.va.raw())))
+    }
+
+    fn nth_symbol(&self, i: u32) -> Option<&Symbol> {
+        self.image.symbols.get(usize::try_from(i).ok()?)
     }
 }
 
@@ -2238,6 +2303,44 @@ mod tests {
     }
 
     /// A document with no session store, so tests cannot see each other's annotations.
+    /// Re-analysing throws away what a tool produced and keeps what a person did. Getting
+    /// that backwards would destroy the only part of a session that cannot be rebuilt.
+    #[test]
+    fn clearing_the_derived_caches_keeps_the_marks() {
+        redbg_session::isolate_for_tests();
+        let Some(path) = fixture("macho-x86_64") else {
+            return;
+        };
+        // A real session, so there is a snapshot and a database to clear.
+        let Ok(mut doc) = Document::open(&path, &LoadOptions::default()) else {
+            return;
+        };
+        let Some(dir) = doc.session_dir().map(Path::to_path_buf) else {
+            return;
+        };
+        let va = doc.start_address().unwrap_or(Va::ZERO);
+        doc.set_mark(va, redbg_model::MarkKind::Comment, "mine");
+        doc.rename(va, "my_name");
+
+        let snapshot = crate::snapshot::path_in(&dir);
+        assert!(snapshot.exists(), "a cold open leaves a snapshot behind");
+
+        assert!(doc.clear_derived().is_ok(), "clearing should not fail");
+        assert!(!snapshot.exists(), "the snapshot is derived and must go");
+
+        // Re-open: the analysis is rebuilt from the file, the annotations come back.
+        let Ok(again) = Document::open(&path, &LoadOptions::default()) else {
+            return;
+        };
+        assert_eq!(
+            again.marks().comment(va),
+            Some("mine"),
+            "a comment is not a cache"
+        );
+        assert_eq!(again.marks().name(va), Some("my_name"), "nor is a name");
+        assert!(!again.functions().is_empty(), "and the analysis is back");
+    }
+
     fn open(name: &str) -> Option<Document> {
         isolate_session_store();
         let path = fixture(name)?;

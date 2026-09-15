@@ -9,6 +9,10 @@ import ghidra.app.decompiler.PrettyPrinter;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import java.io.PrintWriter;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -22,11 +26,17 @@ public class RedbgExport extends GhidraScript {
     public void run() throws Exception {
         String[] args = getScriptArgs();
         String out = args.length > 0 ? args[0] : "/tmp/redbg-decomp.jsonl";
+        String priority = args.length > 1 ? args[1] : null;
         DecompInterface d = new DecompInterface();
         d.openProgram(currentProgram);
         PrintWriter w = new PrintWriter(out);
+        List<Function> todo = order(priority);
+        // Announced before the first function, because only this side knows how many there
+        // will be — redbg counts functions differently and would disagree.
+        w.println("{\"total\":" + todo.size() + "}");
+        w.flush();
         int n = 0;
-        for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+        for (Function f : todo) {
             DecompileResults r = d.decompileFunction(f, 30, monitor);
             if (r == null || !r.decompileCompleted()) {
                 continue;
@@ -43,10 +53,53 @@ public class RedbgExport extends GhidraScript {
             w.println("{\"va\":\"" + f.getEntryPoint() + "\",\"size\":" + size
                       + ",\"name\":" + esc(f.getName()) + ",\"c\":" + esc(c)
                       + ",\"lines\":" + lineMap(pp.getLines()) + "}");
+            // Flushed per function because redbg reads this file while it is being written:
+            // a record still sitting in a buffer is a function the reader cannot show.
+            w.flush();
             n++;
         }
         w.close();
         println("redbg: exported " + n + " functions to " + out);
+    }
+
+    /// Every function, the ones redbg asked for first.
+    ///
+    /// The wait that matters is not how long the whole binary takes but how long the
+    /// function on screen takes, and that is decided here. Everything still gets
+    /// decompiled; the list only says what comes first.
+    private List<Function> order(String priority) {
+        Set<Function> ordered = new LinkedHashSet<>();
+        if (priority != null) {
+            List<String> wanted;
+            try {
+                wanted = Files.readAllLines(Paths.get(priority));
+            } catch (Exception e) {
+                wanted = new ArrayList<>();
+            }
+            for (String line : wanted) {
+                String text = line.trim();
+                if (text.isEmpty()) {
+                    continue;
+                }
+                try {
+                    Address a = currentProgram.getAddressFactory().getDefaultAddressSpace()
+                            .getAddress(Long.parseLong(text, 16));
+                    // An address inside a function is as good as its entry: the cursor is
+                    // rarely on the first byte of the thing being read.
+                    Function f = currentProgram.getFunctionManager().getFunctionContaining(a);
+                    if (f != null) {
+                        ordered.add(f);
+                    }
+                } catch (Exception e) {
+                    // A line that is not an address in this program is simply not a
+                    // priority; the rest of the list still applies.
+                }
+            }
+        }
+        for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+            ordered.add(f);
+        }
+        return new ArrayList<>(ordered);
     }
 
     /// Which machine addresses each line of C came from. Only lines that have one appear;

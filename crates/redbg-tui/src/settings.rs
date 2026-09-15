@@ -42,9 +42,11 @@ pub struct Settings {
     pub show_xrefs: bool,
     pub show_comments: bool,
     pub show_panel: bool,
-    /// Report mouse events to redbg. On, the panes are clickable; off, the terminal keeps
-    /// its own click-and-drag text selection, which is the only way to copy from the screen.
-    pub mouse: bool,
+    /// Whether choosing a row in the side panel hands focus to the listing.
+    ///
+    /// Off by default: the jump happens either way, and keeping focus where it was lets a
+    /// list be walked entry by entry without pressing Tab back into it each time.
+    pub panel_focuses_listing: bool,
     /// Index into [`crate::theme::THEMES`].
     pub theme: usize,
     /// Index into the available decompiler list.
@@ -61,7 +63,7 @@ impl Default for Settings {
             show_xrefs: true,
             show_comments: true,
             show_panel: true,
-            mouse: true,
+            panel_focuses_listing: false,
             theme: 0,
             decompiler: 0,
             decompile_on_open: false,
@@ -94,7 +96,7 @@ impl Settings {
             show_bytes: config.ui.bytes.show,
             bytes_width: usize::from(config.ui.bytes.width).clamp(1, 24),
             show_panel: config.ui.side_panel_ratio > 0.0,
-            mouse: config.ui.mouse,
+            panel_focuses_listing: config.ui.panel_selection_focuses_listing,
             decompiler,
             decompile_on_open: config.external.decompile_on_open,
             ..Self::default()
@@ -167,7 +169,9 @@ impl SettingsDialog {
                 "Show cross-references" => settings.show_xrefs = !settings.show_xrefs,
                 "Show comments" => settings.show_comments = !settings.show_comments,
                 "Show side panel" => settings.show_panel = !settings.show_panel,
-                "Capture the mouse" => settings.mouse = !settings.mouse,
+                "Selection focuses the listing" => {
+                    settings.panel_focuses_listing = !settings.panel_focuses_listing;
+                }
                 "Decompile on open" => {
                     settings.decompile_on_open = !settings.decompile_on_open;
                 }
@@ -205,9 +209,12 @@ impl SettingsDialog {
                 Field::Toggle("Show cross-references", settings.show_xrefs),
                 Field::Toggle("Show comments", settings.show_comments),
                 Field::Toggle("Show side panel", settings.show_panel),
-                Field::Toggle("Capture the mouse", settings.mouse),
-                Field::Note("Capture makes the panes clickable; turning it off"),
-                Field::Note("gives the terminal back its text selection."),
+                Field::Toggle(
+                    "Selection focuses the listing",
+                    settings.panel_focuses_listing,
+                ),
+                Field::Note("Choosing a panel row goes to it either way; this is"),
+                Field::Note("only about whether the keyboard follows."),
             ],
             SettingsTab::Dependencies => {
                 if tools.is_empty() {

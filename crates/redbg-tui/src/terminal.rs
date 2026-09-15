@@ -12,8 +12,8 @@ use crossterm::{
     ExecutableCommand,
     cursor::{Hide, Show},
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -23,7 +23,6 @@ use crossterm::{
 /// Global because the panic hook cannot reach the guard: by the time it runs, the stack
 /// holding the guard is being unwound.
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
-static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
 static KEYS_DISAMBIGUATED: AtomicBool = AtomicBool::new(false);
 
 /// Puts the terminal into TUI mode and restores it on drop.
@@ -35,9 +34,9 @@ pub struct TerminalGuard {
 impl TerminalGuard {
     /// Enter raw mode and the alternate screen.
     ///
-    /// Mouse capture is requested separately because it steals the terminal's own text
-    /// selection; the user can toggle it at runtime (PLAN.md §9.1).
-    pub fn enter(mouse: bool) -> io::Result<Self> {
+    /// Input is keyboard-only, so the terminal keeps its own click-and-drag text
+    /// selection — which is the only way to copy an address off the screen.
+    pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut out = io::stdout();
         out.execute(EnterAlternateScreen)?;
@@ -59,9 +58,6 @@ impl TerminalGuard {
             KEYS_DISAMBIGUATED.store(true, Ordering::SeqCst);
         }
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        if mouse {
-            set_mouse_capture(true)?;
-        }
         Ok(Self { _private: () })
     }
 
@@ -77,26 +73,6 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Turn mouse capture on or off.
-///
-/// Worth a runtime switch rather than a config-file-only setting: capture takes the
-/// terminal's own click-and-drag selection away, and "I need to copy this address" is a
-/// thing that happens mid-session. The Display tab of the settings dialog flips it.
-pub fn set_mouse_capture(on: bool) -> io::Result<()> {
-    let mut out = io::stdout();
-    if on {
-        out.execute(EnableMouseCapture)?;
-    } else {
-        out.execute(DisableMouseCapture)?;
-    }
-    MOUSE_CAPTURED.store(on, Ordering::SeqCst);
-    Ok(())
-}
-
-pub fn mouse_captured() -> bool {
-    MOUSE_CAPTURED.load(Ordering::SeqCst)
-}
-
 /// Restore the terminal to the state we found it in.
 ///
 /// Idempotent, and deliberately ignores errors: this runs on the panic path, where there is
@@ -107,9 +83,6 @@ pub fn restore() {
         return;
     }
     let mut out = io::stdout();
-    if MOUSE_CAPTURED.swap(false, Ordering::SeqCst) {
-        let _ = out.execute(DisableMouseCapture);
-    }
     if KEYS_DISAMBIGUATED.swap(false, Ordering::SeqCst) {
         let _ = out.execute(PopKeyboardEnhancementFlags);
     }

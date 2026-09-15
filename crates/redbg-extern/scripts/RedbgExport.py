@@ -2,7 +2,7 @@
 # from so the two panes can follow each other. The IDA half of RedbgExport.java, emitting
 # the same records so both providers feed one parser.
 #
-#   idat -c -A -SRedbgExport.py decomp.jsonl -Lida.log -odb.i64 <binary>
+#   idat -c -A -SRedbgExport.py decomp.jsonl priority.txt -Lida.log -odb.i64 <binary>
 #
 # IDA splits the `-S` value on spaces itself, so the script and its argument are bare names
 # and the working directory is redbg's. Script arguments arrive in `idc.ARGV`, not
@@ -81,7 +81,39 @@ def render(cfunc):
     return "\n".join(text), lines
 
 
-def export(out):
+def order(priority_path):
+    """Entry addresses, the ones redbg asked for first.
+
+    The wait that matters is not how long the whole binary takes but how long the function
+    on screen takes, and that is decided here. Everything still gets decompiled; the list
+    only says what comes first.
+    """
+    order = []
+    seen = set()
+    try:
+        with open(priority_path) as f:
+            wanted = [line.strip() for line in f if line.strip()]
+    except (IOError, OSError):
+        wanted = []
+    for text in wanted:
+        try:
+            ea = int(text, 16)
+        except ValueError:
+            continue
+        func = ida_funcs.get_func(ea)
+        # An address inside a function is as good as its entry: the cursor is rarely on the
+        # first byte of the thing being read.
+        if func is not None and func.start_ea not in seen:
+            seen.add(func.start_ea)
+            order.append(func.start_ea)
+    for ea in idautils.Functions():
+        if ea not in seen:
+            seen.add(ea)
+            order.append(ea)
+    return order
+
+
+def export(out, priority_path):
     ida_auto.auto_wait()
     if not ida_hexrays.init_hexrays_plugin():
         # Hex-Rays is a separate product from IDA and is licensed per architecture, so an
@@ -92,9 +124,14 @@ def export(out):
                                          % ida_ida.inf_get_procname()}) + "\n")
         return 0
 
+    todo = order(priority_path)
     count = 0
     with open(out, "w") as w:
-        for ea in idautils.Functions():
+        # Announced before the first function, because only this side knows how many there
+        # will be — redbg counts functions differently and would disagree.
+        w.write(json.dumps({"total": len(todo)}) + "\n")
+        w.flush()
+        for ea in todo:
             func = ida_funcs.get_func(ea)
             if func is None:
                 continue
@@ -115,14 +152,18 @@ def export(out):
                 "c": code,
                 "lines": lines,
             }) + "\n")
+            # Flushed per function because redbg reads this file while it is being written:
+            # a record still sitting in a buffer is a function the reader cannot show.
+            w.flush()
             count += 1
     return count
 
 
 if __name__ == "__main__":
     target = idc.ARGV[1] if len(idc.ARGV) > 1 else "decomp.jsonl"
+    priority = idc.ARGV[2] if len(idc.ARGV) > 2 else "priority.txt"
     try:
-        print("redbg: exported %d functions to %s" % (export(target), target))
+        print("redbg: exported %d functions to %s" % (export(target, priority), target))
     except Exception:
         print("redbg: export failed\n%s" % traceback.format_exc())
     ida_pro.qexit(0)

@@ -335,7 +335,7 @@ fn elide(text: &str, max: usize) -> String {
 pub fn run(config: Config) -> Result<Outcome> {
     let mut setup = Setup::new(config);
     let theme = Theme::dark();
-    let mut guard = TerminalGuard::enter(false)?;
+    let mut guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend)?;
 

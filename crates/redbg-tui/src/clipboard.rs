@@ -21,6 +21,21 @@ const TOOLS: [(&str, &[&str]); 5] = [
     ("clip.exe", &[]),
 ];
 
+/// The same platforms, reading rather than writing.
+///
+/// A separate list because the tools are not symmetric: `pbcopy` reads with `pbpaste`, and
+/// the X11 pair need a flag to output rather than a different name.
+const READERS: [(&str, &[&str]); 5] = [
+    ("pbpaste", &[]),
+    ("wl-paste", &["--no-newline"]),
+    ("xclip", &["-selection", "clipboard", "-o"]),
+    ("xsel", &["--clipboard", "--output"]),
+    (
+        "powershell.exe",
+        &["-NoProfile", "-Command", "Get-Clipboard"],
+    ),
+];
+
 /// Copy `text`, returning the tool that took it.
 pub fn copy(text: &str) -> Result<&'static str, String> {
     for (tool, args) in TOOLS {
@@ -46,9 +61,34 @@ pub fn copy(text: &str) -> Result<&'static str, String> {
             (_, Ok(status)) => Err(format!("{tool} exited with {status}")),
         };
     }
-    let names: Vec<&str> = TOOLS.iter().map(|(name, _)| *name).collect();
-    Err(format!(
-        "no clipboard tool found (tried {})",
-        names.join(", ")
-    ))
+    Err(missing(&TOOLS))
+}
+
+/// Read the clipboard, for pasting into a box that is being typed into.
+///
+/// The terminal's own paste — Cmd-V, Ctrl-Shift-V — never reaches this: it arrives as a
+/// bracketed-paste event and is handled there. This is for `Ctrl-V` typed inside redbg,
+/// where the terminal passes the key through rather than acting on it.
+pub fn paste() -> Result<String, String> {
+    for (tool, args) in READERS {
+        let out = Command::new(tool)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let Ok(out) = out else {
+            continue; // not installed; try the next one
+        };
+        if !out.status.success() {
+            return Err(format!("{tool} exited with {}", out.status));
+        }
+        return String::from_utf8(out.stdout)
+            .map_err(|_| format!("{tool} returned text that is not UTF-8"));
+    }
+    Err(missing(&READERS))
+}
+
+fn missing(tools: &[(&str, &[&str])]) -> String {
+    let names: Vec<&str> = tools.iter().map(|(name, _)| *name).collect();
+    format!("no clipboard tool found (tried {})", names.join(", "))
 }

@@ -34,11 +34,15 @@ pub struct Ui {
     pub theme: String,
     /// Box drawing off, for terminals that cannot render it.
     pub ascii: bool,
-    /// Mouse capture steals the terminal's own text selection, so it is also toggleable at
-    /// runtime from the settings dialog.
-    pub mouse: bool,
     /// Side panel width as a fraction of the terminal.
     pub side_panel_ratio: f32,
+    /// Whether choosing a row in the side panel hands focus to the listing.
+    ///
+    /// Off by default. Choosing a string still takes the listing to it either way; this is
+    /// only about where the keyboard ends up. Walking a list of twenty thousand strings and
+    /// looking at each in the listing is one gesture, and having to press Tab back into the
+    /// panel after every one of them makes it twenty thousand.
+    pub panel_selection_focuses_listing: bool,
     pub show_branch_arrows: bool,
     pub bytes: BytesColumn,
 }
@@ -88,8 +92,8 @@ impl Default for Ui {
         Self {
             theme: "redbg-dark".into(),
             ascii: false,
-            mouse: true,
             side_panel_ratio: 0.38,
+            panel_selection_focuses_listing: false,
             show_branch_arrows: true,
             bytes: BytesColumn::default(),
         }
@@ -211,6 +215,22 @@ impl Default for Keys {
     }
 }
 
+/// Settings earlier versions had and this one does not.
+///
+/// Dropped rather than refused. Every other unknown key is an error, because it is almost
+/// always a typo in a setting the user meant to change — but a key redbg itself used to
+/// write is a config file that has outlived the feature it describes, and refusing to start
+/// over one would be a poor way to deliver an upgrade. The next save leaves it out.
+const RETIRED: [(&str, &str); 1] = [("ui", "mouse")];
+
+fn drop_retired(table: &mut toml::Table) {
+    for (section, key) in RETIRED {
+        if let Some(section) = table.get_mut(section).and_then(toml::Value::as_table_mut) {
+            section.remove(key);
+        }
+    }
+}
+
 impl Config {
     /// The name a project drops beside its work to override the user's settings.
     pub const PROJECT_FILE: &'static str = ".redbg.toml";
@@ -278,13 +298,15 @@ impl Config {
     }
 
     pub fn from_toml(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|e| {
+        let table: toml::Table = toml::from_str(text).map_err(|e| {
             RedbgError::new(ErrorCode::Session, format!("invalid config: {e}"))
                 .with_hint("run `redbg config print` to see the effective defaults")
-        })
+        })?;
+        Self::from_table(table)
     }
 
-    fn from_table(table: toml::Table) -> Result<Self> {
+    fn from_table(mut table: toml::Table) -> Result<Self> {
+        drop_retired(&mut table);
         toml::Table::try_into(table).map_err(|e| {
             RedbgError::new(ErrorCode::Session, format!("invalid config: {e}"))
                 .with_hint("run `redbg config print` to see the effective defaults")
@@ -464,6 +486,21 @@ fn merge(base: &mut toml::Table, overlay: toml::Table) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// A config written by an older redbg still loads. Refusing to start over a setting
+    /// redbg itself wrote, and has since retired, would be a poor way to deliver an
+    /// upgrade — and it is the user's whole configuration that stops working, not just the
+    /// retired line.
+    #[test]
+    fn a_setting_that_no_longer_exists_is_dropped_rather_than_fatal() {
+        let c = Config::from_toml("[ui]\nmouse = true\ntheme = \"nord\"\n")
+            .expect("a retired key must not stop the file loading");
+        assert_eq!(c.ui.theme, "nord", "the rest of the section still applies");
+
+        // A real typo is still an error: that is a setting the user meant to change and
+        // silently ignoring it would leave them wondering why nothing happened.
+        assert!(Config::from_toml("[ui]\nthme = \"nord\"\n").is_err());
+    }
 
     #[test]
     fn defaults_are_valid_and_offline() {

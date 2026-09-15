@@ -205,12 +205,19 @@ impl Mark {
 #[derive(Clone, Debug, Default)]
 pub struct Marks {
     items: Vec<Mark>,
+    revision: u64,
 }
 
 impl Marks {
     pub fn from_vec(mut items: Vec<Mark>) -> Self {
         items.sort_by(|a, b| a.va.raw().cmp(&b.va.raw()).then(a.kind.cmp(&b.kind)));
-        Self { items }
+        Self { items, revision: 0 }
+    }
+
+    /// Bumped by every edit. A view that caches anything derived from marks — a narrowed
+    /// list, a rendered row — compares this rather than re-deriving it each frame.
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn all(&self) -> &[Mark] {
@@ -251,6 +258,7 @@ impl Marks {
     /// Add or replace a mark. Returns the stored mark.
     pub fn set(&mut self, va: Va, kind: MarkKind, text: impl Into<String>, now: i64) -> Mark {
         let text = text.into();
+        self.revision = self.revision.wrapping_add(1);
         match self.position(va, kind) {
             Ok(i) => {
                 if let Some(existing) = self.items.get_mut(i) {
@@ -273,6 +281,7 @@ impl Marks {
         match self.position(va, kind) {
             Ok(i) => {
                 self.items.remove(i);
+                self.revision = self.revision.wrapping_add(1);
                 true
             }
             Err(_) => false,

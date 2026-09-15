@@ -256,3 +256,41 @@ fn branch_targets_land_inside_the_image() {
         assert!(checked > 0, "{name}: found no direct branches to check");
     }
 }
+
+/// 32-bit x86 has no pc-relative addressing, so the address of a string is in the encoding
+/// itself: as a bare immediate that `push` hands to a function, or as a memory operand with
+/// no registers in it at all. Both were missed, which left every 32-bit binary with no data
+/// references whatever — a string that is used ten times reads as one nothing points at.
+#[test]
+fn x86_32_reaches_data_by_absolute_address() {
+    let mut d = dec(Arch::X86);
+    let base = Va(0x0040_1000);
+    // push 0x004b_1045 | mov eax, 0x004b_1045 | mov eax, [0x004b_1045] | add esp, 8
+    let code: &[u8] = &[
+        0x68, 0x45, 0x10, 0x4b, 0x00, // push offset 0x004b_1045
+        0xb8, 0x45, 0x10, 0x4b, 0x00, // mov eax, 0x004b_1045
+        0xa1, 0x45, 0x10, 0x4b, 0x00, // mov eax, ds:0x004b_1045
+        0x83, 0xc4, 0x08, // add esp, 8
+    ];
+    let insns = decode_all(&mut d, code, base, 16);
+    let refs: Vec<(u64, Vec<u64>)> = insns
+        .iter()
+        .map(|i| (i.va.raw(), i.refs.iter().map(|r| r.to.raw()).collect()))
+        .collect();
+
+    assert_eq!(
+        refs[0].1,
+        vec![0x004b_1045],
+        "`push offset` is how a 32-bit binary passes a string: {:?}",
+        insns[0].operands
+    );
+    assert_eq!(
+        refs[1].1,
+        vec![0x004b_1045],
+        "and `mov reg, offset` the same"
+    );
+    assert_eq!(refs[2].1, vec![0x004b_1045], "as does an absolute load");
+    // A small constant is a constant. Nothing maps address 8, so the analyser drops it,
+    // but the decoder offering it at all is what lets the analyser decide.
+    assert_eq!(refs[3].1, vec![8], "offered, for the analyser to reject");
+}

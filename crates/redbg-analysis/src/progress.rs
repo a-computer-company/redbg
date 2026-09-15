@@ -33,11 +33,15 @@ pub enum Tier {
 impl Tier {
     pub const ALL: [Self; 3] = [Self::Sweep, Self::Descent, Self::Strings];
 
+    /// What this tier is doing, for a person watching it happen.
+    ///
+    /// Not the tier number. "T1" is how PLAN.md numbers the analysis pipeline and it means
+    /// nothing to someone waiting for a binary to open.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Sweep => "T1 sweep",
-            Self::Descent => "T2 functions",
-            Self::Strings => "T3 strings",
+            Self::Sweep => "disassembling",
+            Self::Descent => "finding functions",
+            Self::Strings => "reading strings",
         }
     }
 
@@ -157,6 +161,31 @@ impl Monitor {
         }
     }
 
+    /// How far the analysis as a whole has got.
+    ///
+    /// The tiers are weighted equally. They do not take equal time — descent is usually the
+    /// long one — but a bar whose segments are sized by a guess at their durations is wrong
+    /// just as often and in a way nobody can predict, and this one at least never goes
+    /// backwards.
+    pub fn overall_percent(&self) -> u32 {
+        let total: u32 = Tier::ALL
+            .iter()
+            .map(|t| self.state(*t).percent().unwrap_or(0))
+            .sum();
+        let tiers = u32::try_from(Tier::ALL.len()).unwrap_or(1).max(1);
+        (total / tiers).min(100)
+    }
+
+    /// The tier being worked on, for a screen that says what is happening.
+    ///
+    /// The first that is not finished, so a tier still waiting its turn is named rather
+    /// than leaving the line blank between one tier ending and the next beginning.
+    pub fn current(&self) -> Option<Tier> {
+        Tier::ALL
+            .into_iter()
+            .find(|t| self.state(*t) != TierState::Done)
+    }
+
     /// Mark every tier finished. What a warm open reports: the work was done, once, and
     /// reading a snapshot is not a tier.
     pub fn finish_all(&self) {
@@ -198,6 +227,33 @@ mod tests {
         assert_eq!(m.state(Tier::Descent).percent(), Some(100));
         m.set_total(Tier::Descent, 80);
         assert_eq!(m.state(Tier::Descent).percent(), Some(50));
+    }
+
+    /// The one bar the loading screen shows: it has to move with the tiers and never go
+    /// backwards, including across the seam where one tier ends and the next has not begun.
+    #[test]
+    fn overall_progress_climbs_with_the_tiers_and_never_retreats() {
+        let m = Monitor::new();
+        assert_eq!(m.overall_percent(), 0);
+        assert_eq!(m.current(), Some(Tier::Sweep));
+
+        m.begin(Tier::Sweep, 100);
+        m.advance(Tier::Sweep, 50);
+        assert_eq!(m.overall_percent(), 16, "half of the first of three");
+
+        m.finish(Tier::Sweep);
+        let seam = m.overall_percent();
+        assert_eq!(seam, 33);
+        assert_eq!(m.current(), Some(Tier::Descent), "names the next one");
+        m.begin(Tier::Descent, 10);
+        assert!(
+            m.overall_percent() >= seam,
+            "a tier beginning must not undo the one that ended"
+        );
+
+        m.finish_all();
+        assert_eq!(m.overall_percent(), 100);
+        assert_eq!(m.current(), None);
     }
 
     #[test]

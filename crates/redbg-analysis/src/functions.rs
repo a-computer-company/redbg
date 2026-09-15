@@ -550,6 +550,13 @@ fn walk_function(
             }
 
             for r in &insn.refs {
+                // A data reference decoded from an immediate is only a candidate: `add
+                // esp, 8` has an operand of 8, and 8 is an address in the same sense that
+                // any number is. What settles it is whether the image maps it. Control flow
+                // is already resolved to a real target and is not second-guessed here.
+                if !matches!(r.kind, RefKind::Call | RefKind::Jump) && !memory.is_mapped(r.to) {
+                    continue;
+                }
                 edges.push(Edge {
                     from: va,
                     to: r.to,
