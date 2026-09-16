@@ -159,7 +159,7 @@ enum Cmd {
         #[arg(long, short = 'a')]
         at: Option<String>,
         /// How many bytes to read.
-        #[arg(long, short = 'n', default_value_t = 256)]
+        #[arg(long, short = 'n', alias = "count", default_value_t = 256)]
         len: usize,
         /// `hex` is a dump with ASCII, `raw` writes the bytes themselves to stdout, `c` and
         /// `rust` emit a source literal ready to paste.

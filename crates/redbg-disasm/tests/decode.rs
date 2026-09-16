@@ -182,10 +182,60 @@ fn undecodable_bytes_yield_nothing() {
     // Empty and short buffers must not panic.
     assert!(d.decode(&[], Va(0x1000)).is_none());
     assert!(d.decode(&[0x00], Va(0x1000)).is_none());
+}
+
+/// A word the decoder does not know costs one line, not the rest of the function.
+///
+/// What prompted this was an arm64e prologue: `decode_all` stopped at the first unknown
+/// opcode, and because that opcode was the *first* instruction of nearly every function in
+/// the binary, the whole thing disassembled to nothing at all.
+#[test]
+fn an_unknown_word_does_not_end_the_disassembly() {
+    let mut d = dec(Arch::Aarch64);
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // not an encoding
+    code.extend_from_slice(&[0xf4, 0x4f, 0xbe, 0xa9]); // stp x20, x19, [sp, #-0x20]!
+
+    let insns = decode_all(&mut d, &code, Va(0x1000), 10);
     assert_eq!(
-        decode_all(&mut d, &[0xff, 0xff, 0xff, 0xff], Va(0x1000), 10).len(),
-        0
+        insns.len(),
+        2,
+        "decoding must continue past the unknown word"
     );
+    assert!(insns[0].is_invalid());
+    assert_eq!(&*insns[0].mnemonic, ".word");
+    assert_eq!(&*insns[0].operands, "0xffffffff", "and it names the opcode");
+    assert_eq!(
+        insns[1].va,
+        Va(0x1004),
+        "the next instruction is where it should be"
+    );
+    assert_eq!(&*insns[1].mnemonic, "stp");
+}
+
+/// `FEAT_PAuth_LR`, which Capstone 5 does not know, decodes through the fallback table.
+#[test]
+fn arm64e_pauth_lr_decodes() {
+    let mut d = dec(Arch::Aarch64);
+    let prologue = d
+        .decode(&[0xfe, 0xa7, 0xc1, 0xda], Va(0x1a5f_8b208))
+        .unwrap();
+    assert_eq!(&*prologue.mnemonic, "pacibsppc");
+    assert_eq!(prologue.class, InsnClass::Other);
+
+    // Classified as a return, or the recursive walk runs straight past the end of every
+    // function into the next one.
+    let epilogue = d
+        .decode(&[0xdf, 0x01, 0x20, 0x55], Va(0x1a5f_8b240))
+        .unwrap();
+    assert_eq!(&*epilogue.mnemonic, "retabsppc");
+    assert_eq!(epilogue.flow, Flow::Return);
+    assert!(
+        epilogue.refs.is_empty(),
+        "the label is a signing site, not a target"
+    );
+
+    assert_eq!(d.decode_len(&[0xfe, 0xa7, 0xc1, 0xda], Va(0x1000)), Some(4));
 }
 
 /// Decoding straight out of a real binary, through `MemorySource`.

@@ -98,12 +98,46 @@ impl Decoder for CapstoneDecoder {
     fn decode_len(&mut self, bytes: &[u8], va: Va) -> Option<u8> {
         // `disasm_count(.., 1)` decodes exactly one instruction and stops, so this does not
         // pay for the rest of the buffer.
-        let insns = self.cs.disasm_count(bytes, va.raw(), 1).ok()?;
-        let insn = insns.iter().next()?;
-        u8::try_from(insn.len()).ok().filter(|n| *n > 0)
+        if let Ok(insns) = self.cs.disasm_count(bytes, va.raw(), 1)
+            && let Some(insn) = insns.iter().next()
+            && let Ok(len) = u8::try_from(insn.len())
+            && len > 0
+        {
+            return Some(len);
+        }
+        self.decode_extra_len(bytes)
     }
 
     fn decode(&mut self, bytes: &[u8], va: Va) -> Option<Instruction> {
+        self.decode_capstone(bytes, va)
+            .or_else(|| self.decode_extra(bytes, va))
+    }
+
+    fn registers(&mut self, bytes: &[u8], va: Va) -> Option<crate::RegisterUse> {
+        self.registers_inner(bytes, va)
+    }
+}
+
+impl CapstoneDecoder {
+    /// Encodings Capstone does not know, tried only once it has declined the bytes.
+    ///
+    /// Ordering matters: nothing consulted here can shadow an instruction Capstone decodes,
+    /// so adding to it can only ever turn a failure into an answer.
+    fn decode_extra(&self, bytes: &[u8], va: Va) -> Option<Instruction> {
+        match self.arch {
+            Arch::Aarch64 => crate::pauth_lr::decode(bytes, va),
+            _ => None,
+        }
+    }
+
+    fn decode_extra_len(&self, bytes: &[u8]) -> Option<u8> {
+        match self.arch {
+            Arch::Aarch64 => crate::pauth_lr::decode_len(bytes),
+            _ => None,
+        }
+    }
+
+    fn decode_capstone(&mut self, bytes: &[u8], va: Va) -> Option<Instruction> {
         let insns = self.cs.disasm_count(bytes, va.raw(), 1).ok()?;
         let insn = insns.iter().next()?;
         let len = u8::try_from(insn.len()).ok().filter(|n| *n > 0)?;
@@ -149,7 +183,7 @@ impl Decoder for CapstoneDecoder {
         })
     }
 
-    fn registers(&mut self, bytes: &[u8], va: Va) -> Option<crate::RegisterUse> {
+    fn registers_inner(&mut self, bytes: &[u8], va: Va) -> Option<crate::RegisterUse> {
         let insns = self.cs.disasm_count(bytes, va.raw(), 1).ok()?;
         let insn = insns.iter().next()?;
         let detail = self.cs.insn_detail(insn).ok()?;

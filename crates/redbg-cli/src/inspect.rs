@@ -768,7 +768,14 @@ pub(crate) fn disasm(target: &Target<'_>, args: &DisasmArgs<'_>) -> Result<()> {
         );
     }
     if insns.is_empty() {
-        println!("{dim}(nothing decoded at {at}){off}");
+        println!("{dim}(no readable bytes at {at}){off}");
+    }
+    let unknown = insns.iter().filter(|i| i.is_invalid()).count();
+    if unknown > 0 {
+        eprintln!(
+            "redbg: {unknown} of {} words did not decode and are shown as `.word`",
+            insns.len()
+        );
     }
     Ok(())
 }

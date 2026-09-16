@@ -1832,7 +1832,7 @@ fn on_enter(app: &mut App) {
             if app.settings.panel_focuses_listing {
                 app.focus = Focus::Listing;
             }
-        } else {
+        } else if !app.panel.toggle_selected_group() {
             // Silence here reads as a broken key. Say why there is nowhere to go.
             app.note("this row has no address to jump to", true);
         }
@@ -2195,6 +2195,21 @@ fn draw_header(frame: &mut ratatui::Frame, app: &App, area: Rect) {
         .map_or_else(|| "?".to_string(), |n| n.to_string_lossy().into_owned());
     let t = &app.theme;
     let sep = Span::styled(" · ", Style::default().fg(t.chrome));
+    // Which slice of a universal binary is open, and where it starts. Without it the first
+    // address in the listing looks unrelated to anything a hex dump of the file shows.
+    let slice = img
+        .slices
+        .iter()
+        .position(|s| s.offset == img.slice_offset)
+        .map(|i| {
+            format!(
+                " slice {}/{} at {}",
+                i + 1,
+                img.slices.len(),
+                img.slice_offset
+            )
+        })
+        .unwrap_or_default();
     let mut spans = vec![
         Span::styled(
             " redbg ",
@@ -2203,7 +2218,7 @@ fn draw_header(frame: &mut ratatui::Frame, app: &App, area: Rect) {
         Span::styled(name, Style::default().fg(t.symbol)),
         sep.clone(),
         Span::styled(
-            format!("{}/{}", img.format.as_str(), img.arch.as_str()),
+            format!("{}/{}{slice}", img.format.as_str(), img.arch.as_str()),
             Style::default().fg(t.status),
         ),
         sep.clone(),

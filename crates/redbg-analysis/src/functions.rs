@@ -74,6 +74,17 @@ pub struct AnalysisStats {
 
 /// Bounds on the walk, so a hostile or pathological binary cannot spin forever.
 const MAX_BLOCKS: u32 = 2_000_000;
+
+/// How many undecodable instructions in a row the walk steps over before giving up.
+///
+/// One unknown encoding in the middle of a function is an opcode the decoder has not been
+/// taught, and abandoning the other forty instructions — and every call they make — is a
+/// far worse answer than stepping over it. A *run* of them means the walk has left code, and
+/// carrying on would invent references out of data.
+///
+/// The residual risk is an unknown encoding that was itself a terminator: the walk steps
+/// past it into whatever follows. Keeping this small is what bounds that.
+const MAX_UNKNOWN_RUN: u32 = 2;
 const MAX_FUNCTIONS: usize = 500_000;
 const MAX_PROLOGUE_SCAN: usize = 200_000;
 
@@ -510,6 +521,8 @@ fn walk_function(
         }
 
         let mut va = block_start;
+        let align = decoder.arch().insn_align().max(1);
+        let mut unknown = 0u32;
         loop {
             if !in_executable(va, executable) {
                 break;
@@ -528,12 +541,18 @@ fn walk_function(
             let Ok(bytes) = memory.read_slice(va, usize::try_from(readable).unwrap_or(0)) else {
                 break;
             };
-            let Some(insn) = decoder.decode(&bytes, va) else {
-                break;
+            let decoded = decoder
+                .decode(&bytes, va)
+                .filter(|i| i.len > 0 && i.class != InsnClass::Invalid);
+            let Some(insn) = decoded else {
+                unknown += 1;
+                if unknown > MAX_UNKNOWN_RUN {
+                    break;
+                }
+                va = va.offset(align);
+                continue;
             };
-            if insn.len == 0 || insn.class == InsnClass::Invalid {
-                break;
-            }
+            unknown = 0;
             insn_starts.push(va);
 
             // aarch64 reaches a string in two instructions: `adrp` loads the 4 KB page and

@@ -5,6 +5,7 @@
 
 pub mod capstone_backend;
 pub mod decoder;
+mod pauth_lr;
 
 pub use capstone_backend::CapstoneDecoder;
 pub use decoder::{Decoder, RegisterUse, decode_all};

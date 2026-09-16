@@ -10,7 +10,8 @@
 //! Conflating the two is the reason naive disassemblers spend a second formatting strings
 //! nobody will ever read.
 
-use redbg_model::{Arch, Instruction, Va};
+use redbg_model::{Arch, Flow, InsnClass, Instruction, Va};
+use smallvec::SmallVec;
 
 /// Decodes bytes into instructions for one architecture.
 ///
@@ -71,25 +72,57 @@ impl RegisterUse {
 
 /// Decode instructions from `bytes` starting at `va` until the buffer runs out.
 ///
-/// Stops at the first byte sequence that does not decode, rather than skipping it: in a
-/// linear sweep an undecodable byte usually means the sweep has wandered into data, and
-/// stepping over it invents instructions that are not there.
+/// Bytes that do not decode become one [`InsnClass::Invalid`] placeholder of the
+/// architecture's instruction alignment, and decoding continues past them. Stopping instead
+/// — which is what this did — loses the whole function to a single opcode the decoder has
+/// not been taught, and there is nothing to resynchronise on a fixed-width ISA: the next
+/// instruction begins exactly `insn_align` bytes along. The placeholder is what an
+/// assembler would emit to reproduce the bytes, so the line names the opcode that failed
+/// rather than leaving an empty listing to be explained.
 pub fn decode_all(decoder: &mut dyn Decoder, bytes: &[u8], va: Va, max: usize) -> Vec<Instruction> {
+    let align = usize::try_from(decoder.arch().insn_align())
+        .unwrap_or(1)
+        .max(1);
     let mut out = Vec::new();
     let mut offset = 0usize;
     while out.len() < max && offset < bytes.len() {
         let Some(rest) = bytes.get(offset..) else {
             break;
         };
-        let Some(insn) = decoder.decode(rest, va.offset(offset as u64)) else {
-            break;
-        };
-        let len = insn.len as usize;
-        if len == 0 {
-            break; // a zero-length decode would loop forever
-        }
+        let at = va.offset(offset as u64);
+        // A zero-length decode would loop forever, so it counts as a failure to decode.
+        let insn = decoder
+            .decode(rest, at)
+            .filter(|i| i.len > 0)
+            .unwrap_or_else(|| undecodable(rest, at, align));
+        offset += usize::from(insn.len);
         out.push(insn);
-        offset += len;
     }
     out
+}
+
+/// The placeholder for bytes that do not decode.
+fn undecodable(bytes: &[u8], va: Va, align: usize) -> Instruction {
+    let (mnemonic, operands, len) = match bytes.get(..align.min(4)) {
+        Some(&[a, b, c, d]) => (
+            ".word",
+            format!("{:#010x}", u32::from_le_bytes([a, b, c, d])),
+            4u8,
+        ),
+        Some(&[a, b]) => (".short", format!("{:#06x}", u16::from_le_bytes([a, b])), 2),
+        _ => (
+            ".byte",
+            format!("{:#04x}", bytes.first().copied().unwrap_or(0)),
+            1,
+        ),
+    };
+    Instruction {
+        va,
+        len,
+        mnemonic: mnemonic.into(),
+        operands: operands.into(),
+        class: InsnClass::Invalid,
+        flow: Flow::Fallthrough,
+        refs: SmallVec::new(),
+    }
 }

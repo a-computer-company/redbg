@@ -390,6 +390,20 @@ impl Panel {
         }
     }
 
+    /// `Enter` on a collapsible group, for the groups that have no address to jump to.
+    ///
+    /// The universal header sits at file offset zero, which belongs to no slice and so has
+    /// no address at all. Opening it is the only thing `Enter` there can mean.
+    pub fn toggle_selected_group(&mut self) -> bool {
+        let RowAction::Group(group) = self.selected_action() else {
+            return false;
+        };
+        if !self.expanded.insert(group) {
+            self.expanded.remove(&group);
+        }
+        true
+    }
+
     /// Move between the Image tab's lists. The selection restarts, because row three of the
     /// sections list means nothing in the imports list.
     pub fn step_image_tab(&mut self, delta: i64) {

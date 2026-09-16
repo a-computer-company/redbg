@@ -195,7 +195,7 @@ fn parse_macho(
             bind_import_slots(file, macho, slice_offset, &mut symbols);
             symbols
         },
-        headers: headers(file, macho, &slices),
+        headers: headers(file, macho, &slices, slice_offset),
         function_starts: function_starts(file, macho, slice_offset),
         fixups: crate::fixups::ChainedFixups::parse(
             file,
@@ -730,10 +730,15 @@ fn arch_from_cputype(cputype: u32, _subtype: u32) -> Arch {
 }
 
 /// Every header this file carries, decoded, plus what a signature scan found in it.
-fn headers(file: &MappedFile, macho: &MachO, slices: &[Slice]) -> Vec<HeaderGroup> {
+fn headers(
+    file: &MappedFile,
+    macho: &MachO,
+    slices: &[Slice],
+    slice_offset: FileOffset,
+) -> Vec<HeaderGroup> {
     let mut groups = Vec::new();
     if !slices.is_empty() {
-        groups.push(fat_group(slices));
+        groups.push(fat_group(slices, slice_offset));
     }
     groups.push(mach_header_group(macho));
     groups.push(load_command_group(macho));
@@ -742,13 +747,21 @@ fn headers(file: &MappedFile, macho: &MachO, slices: &[Slice]) -> Vec<HeaderGrou
     groups
 }
 
-fn fat_group(slices: &[Slice]) -> HeaderGroup {
+fn fat_group(slices: &[Slice], slice_offset: FileOffset) -> HeaderGroup {
     let mut g = HeaderGroup::new("universal header", format!("{} slices", slices.len()))
         .at(FileOffset::ZERO);
     for slice in slices {
-        g.push(
+        // Slices do not overlap, so only the open one's offset falls inside the address
+        // map: giving every row its offset is also what makes exactly that row jumpable.
+        let shown = if slice.offset == slice_offset {
+            "  \u{2190} shown"
+        } else {
+            ""
+        };
+        g.push_at(
             slice.arch.as_str(),
-            format!("{} + {:#x} bytes", slice.offset, slice.size),
+            format!("{} + {:#x} bytes{shown}", slice.offset, slice.size),
+            slice.offset,
         );
     }
     g
