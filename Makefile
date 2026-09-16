@@ -28,7 +28,6 @@ install: build ## Build and install into PREFIX/bin
 	@$(SUDO) install -m 0755 $(TARGET) $(BINDIR)/$(BIN)
 	@echo
 	@echo "  $(BIN) $$($(BINDIR)/$(BIN) --version | awk '{print $$2}') → $(BINDIR)/$(BIN)"
-	@echo "  point an agent at it with: $(BIN) --agents-read-this"
 	@echo
 
 # Sessions are left alone: they are the user's work, not ours to delete.
